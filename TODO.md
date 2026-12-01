@@ -69,3 +69,8 @@ still pinged), a 1000-bit RSA key (SSH works). Coordinates clamp to about x 100-
 
 - No coursework in the repo or the package: every sample is listed with its origin in
   `tests/fixtures/README.md`, and a test fails on one that isn't.
+
+- `no switchport access vlan` in `config()` is appended as a line instead of removing the
+  setting: `interface_config()` still shows `switchport access vlan 30` and gains a
+  `switchport access` key (found 1 Dec 2026 writing the hardening tests). Check what Packet
+  Tracer saves after `no switchport access vlan`, then make `merge_config` remove it.

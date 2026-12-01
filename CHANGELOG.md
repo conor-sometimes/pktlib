@@ -4,6 +4,11 @@
 
 ### Added
 
+- `audit(net, hardening=True)` and `pktlib audit --hardening`: security settings a marker
+  checks that the network works without. A trunk port still carrying `switchport access vlan`,
+  a trunk port (shut down too) without `switchport nonegotiate`, and VTY lines on a device
+  with an RSA key and no `transport input ssh`. From a marked lab (1 Dec 2026), not from
+  Packet Tracer.
 - `d.log_commands(commands, end=datetime.now())` logs a run of commands as typed at that
   device: each prompt follows the mode IOS is in (`R1>`, `R1#`, `R1(config)#`,
   `R1(config-if)#`, ...), and the gap between commands is 30 to 60 whole seconds from the

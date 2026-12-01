@@ -6,6 +6,7 @@ pktlib info    in.pkt                devices, ports in use, links, addresses
                                      (a .pka: its items and tests; --answers adds
                                      the values, then the answer network)
 pktlib audit   in.pkt                what's wrong that can be seen in the file (exit 1 if anything)
+pktlib audit --hardening in.pkt     the same, plus security settings a marker checks
                                      (a .pka: its answer network)
 pktlib dump    in.pkt  [out.py]      .pkt -> a Python script that rebuilds it
 """
@@ -106,13 +107,13 @@ def _log(path: str) -> str:
     return "\n".join(lines) + f"\n{len(entries)} command(s)\n"
 
 
-def _audit_files(paths: list[str]) -> int:
+def _audit_files(paths: list[str], *, hardening: bool = False) -> int:
     """Audit each file; exit 1 if any has a problem or can't be read."""
     bad = 0
     for path in paths:
         try:
             opened = _open(path)
-            found = audit(opened.answer if isinstance(opened, Activity) else opened)
+            found = audit(opened.answer if isinstance(opened, Activity) else opened, hardening=hardening)
         except PktError as e:
             print(f"pktlib: {path}: {e}", file=sys.stderr)
             bad += 1
@@ -145,7 +146,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("info")
     p.add_argument("src")
     p.add_argument("--answers", action="store_true", help="a .pka: show each item's value and the answer network")
-    sub.add_parser("audit").add_argument("src", nargs="+")
+    p = sub.add_parser("audit")
+    p.add_argument("src", nargs="+")
+    p.add_argument(
+        "--hardening", action="store_true", help="also security settings a marker checks (DTP, trunk ports, VTY SSH)"
+    )
     sub.add_parser("log", help="list the commands typed in the file (Options > View Command Log)").add_argument("src")
     args = ap.parse_args(argv)
 
@@ -159,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "info":
             _out(None, _info(args.src, answers=args.answers))
         elif args.cmd == "audit":
-            return _audit_files(args.src)
+            return _audit_files(args.src, hardening=args.hardening)
         elif args.cmd == "log":
             _out(None, _log(args.src))
         elif args.cmd == "dump":

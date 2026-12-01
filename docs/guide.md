@@ -159,6 +159,13 @@ address, or a subnet overlapping another port's; and config Packet Tracer drops 
 reload, such as a VTY password under `security passwords min-length`. It reads the file
 only, so still test in Packet Tracer.
 
+`pktlib.audit(net, hardening=True)` (`pktlib audit --hardening lab.pkt`) adds security
+settings a marker checks that the network runs fine without: a trunk port still carrying a
+`switchport access vlan`, any trunk port (shut down or not) without `switchport nonegotiate`,
+and VTY lines on a device with an RSA key that don't say `transport input ssh`. These came
+from a marked lab, not from Packet Tracer: they cost marks in a file whose pings and SSH
+login all worked.
+
 Also: `net.duplicate_macs()`, `net.duplicate_link_locals()`,
 `pktlib.refused(lines, model=None)` (config Packet Tracer drops; give the model,
 such as `"2960-24TT"`, for its own rules), and

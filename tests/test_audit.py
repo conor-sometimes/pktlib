@@ -113,3 +113,79 @@ def test_a_vty_password_under_min_length_is_flagged():
     found = [p for p in pktlib.audit(net) if "min-length" in p]
     assert len(found) == 1 and found[0].devices == ("R1",)
     assert found[0].startswith("R1: `password cisco` under `line vty 0 4`")
+
+
+def test_hardening_marking_points(net):
+    """LAN Cybersecurity A2 (ATU, marked 1 Dec 2026): a file whose pings and SSH worked lost
+    marks for a trunk port still carrying an access VLAN, trunk ports (shut ones too) without
+    `switchport nonegotiate`, and VTY lines with no `transport input ssh`. The plain audit
+    stays quiet about all three; hardening=True lists each."""
+    sw = net.switch("S3")
+    sw.config(
+        [
+            "interface FastEthernet0/1",
+            " switchport access vlan 30",
+            " switchport trunk native vlan 99",
+            " switchport mode trunk",
+            " switchport nonegotiate",
+            "interface FastEthernet0/3",
+            " sw mode tr",
+            " shutdown",
+            "interface FastEthernet0/4",
+            " switchport mode trunk",
+            " sw nonego",
+            " shutdown",
+            "interface FastEthernet0/6",
+            " switchport access vlan 30",
+            " switchport mode access",
+        ]
+    )
+    r = net.router("R1", "2911")
+    r.config(["hostname R1", "ip domain-name contoso.com", "line vty 0 4", " login local"])
+    r.generate_rsa_key(1024)
+    assert audit(net) == []
+    found = audit(net, hardening=True)
+    assert [p.devices for p in found] == [("S3",), ("S3",), ("R1",)]
+    assert "S3.FastEthernet0/1 is a trunk but still has `switchport access vlan 30`" in found[0]
+    assert found[1].startswith("S3.FastEthernet0/3 is a trunk without `switchport nonegotiate`")
+    assert "shut down" in found[1]
+    assert "`line vty 0 4` has no `transport input ssh`" in found[2]
+
+
+def test_hardening_is_quiet_on_the_fixed_config(net):
+    sw = net.switch("S3")
+    sw.config(
+        [
+            "interface FastEthernet0/1",
+            " switchport trunk native vlan 99",
+            " switchport mode trunk",
+            " switchport nonegotiate",
+            "interface FastEthernet0/3",
+            " sw mode tr",
+            " sw nonego",
+            " shutdown",
+        ]
+    )
+    r = net.router("R1", "2911")
+    r.config(["hostname R1", "ip domain-name contoso.com", "line vty 0 4", " login local", " transport input ssh"])
+    r.generate_rsa_key(1024)
+    assert audit(net, hardening=True) == []
+
+
+def test_hardening_skips_vty_without_an_rsa_key(net):
+    r = net.router("R", "2911")
+    r.config(["line vty 0 4", " login"])
+    assert audit(net, hardening=True) == []
+
+
+def test_cli_audit_hardening(tmp_path, net):
+    sw = net.switch("S")
+    sw.config(["interface FastEthernet0/1", " switchport mode trunk"])
+    f = tmp_path / "sw.pkt"
+    net.save(f)
+    plain = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(f)], capture_output=True, text=True)
+    assert plain.returncode == 0
+    run = subprocess.run(
+        [sys.executable, "-m", "pktlib", "audit", "--hardening", str(f)], capture_output=True, text=True
+    )
+    assert run.returncode == 1 and "without `switchport nonegotiate`" in run.stdout

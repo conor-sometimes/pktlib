@@ -12,12 +12,20 @@ router-ids, router ports given their subnet's network or broadcast address, a
 subnet that overlaps another port's on the same router, or a VTY password under
 `security passwords min-length`.
 A clean audit doesn't prove a ping works: still test in Packet Tracer.
+
+`audit(net, hardening=True)` (`pktlib audit --hardening`) also lists security settings a
+marker looks for that the network runs fine without: a trunk port still carrying a
+`switchport access vlan`, a trunk port (shut down or not) without `switchport nonegotiate`,
+and VTY lines on a device with an RSA key that don't say `transport input ssh`. These are
+marking points, not Packet Tracer behaviour: LAN Cybersecurity Assignment 2 (ATU, marked
+1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked.
 """
 
 from __future__ import annotations
 
 import ipaddress
 from collections import defaultdict
+from collections.abc import Iterable
 
 from ._iosconfig import blocks, refused
 from ._model import Device, Network
@@ -45,8 +53,67 @@ def _iface(addr: str | None) -> ipaddress.IPv4Interface | None:
         return None
 
 
-def audit(net: Network) -> list[Problem]:
-    """Everything wrong that can be seen in the file, one Problem each."""
+def _says(lines: Iterable[str], *want: str) -> bool:
+    """A line is exactly the command `want`, IOS shorthand allowed (`sw nonego`)."""
+    for line in lines:
+        words = line.lower().split()
+        if len(words) == len(want) and all(
+            len(w) >= 2 and full.startswith(w) for w, full in zip(words, want, strict=True)
+        ):
+            return True
+    return False
+
+
+def hardening(net: Network) -> list[Problem]:
+    """Security settings a marker checks that the network works without (see the module doc)."""
+    problems: list[Problem] = []
+    for d in net.devices:
+        if not d.has_ios:
+            continue
+        for header, body in blocks(d.running_config):
+            if not header.startswith("interface "):
+                continue
+            name = header[len("interface ") :]
+            mode = next(
+                (ln.split()[-1].lower() for ln in body if _says([ln.rsplit(" ", 1)[0]], "switchport", "mode")), ""
+            )
+            if len(mode) < 2 or not "trunk".startswith(mode):
+                continue
+            leftover = next(
+                (ln.strip() for ln in body if _says([ln.rsplit(" ", 1)[0]], "switchport", "access", "vlan")), None
+            )
+            if leftover:
+                problems.append(
+                    Problem(
+                        f"{d.name}.{name} is a trunk but still has `{leftover}`: a port is access or trunk, not both",
+                        d.name,
+                    )
+                )
+            if not _says(body, "switchport", "nonegotiate"):
+                shut = " (it's shut down, but still counts)" if _says(body, "shutdown") else ""
+                problems.append(
+                    Problem(f"{d.name}.{name} is a trunk without `switchport nonegotiate`, so DTP is on{shut}", d.name)
+                )
+        if d.rsa_key is not None:
+            for header, body in blocks(d.running_config):
+                if header.startswith("line vty") and not _says(body, "transport", "input", "ssh"):
+                    problems.append(
+                        Problem(
+                            f"{d.name}: `{header}` has no `transport input ssh`, so it takes Telnet as well as SSH",
+                            d.name,
+                        )
+                    )
+    return problems
+
+
+def audit(net: Network, *, hardening: bool = False) -> list[Problem]:
+    """Everything wrong that can be seen in the file, one Problem each; with
+    `hardening=True`, also the security settings in `hardening()`."""
+    problems = _audit(net)
+    return problems + _hardening(net) if hardening else problems
+
+
+def _audit(net: Network) -> list[Problem]:
     problems: list[Problem] = []
     owners: dict[str, list[tuple[str, str]]] = defaultdict(list)  # ip -> [(device, port), ...]
     router_ifaces: list[tuple[Device, str, ipaddress.IPv4Interface]] = []
@@ -209,3 +276,6 @@ def audit(net: Network) -> list[Problem]:
                 Problem(f"{d.name} has {len(nets)} networks but no routing protocol or static route", d.name)
             )
     return problems
+
+
+_hardening = hardening
