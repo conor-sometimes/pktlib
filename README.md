@@ -72,6 +72,7 @@ lists what and how we know.
 |---|---|
 | `pktlib info lab.pkt` | devices, links and addresses (a `.pka`: its items and tests; `--answers` adds the values) |
 | `pktlib audit lab.pkt` | problems you can see without running the simulation; exit code 1 if any (a `.pka`: its answer network) |
+| `pktlib audit --hardening lab.pkt` | the same, plus security settings a marker checks: DTP on trunk ports, leftover access VLANs, SSH-only VTY lines |
 | `pktlib log lab.pkt` | the commands typed in the file, with times (Options > View Command Log) |
 | `pktlib dump lab.pkt [out.py]` | a Python script that rebuilds the file |
 | `pktlib decode lab.pkt [out.xml]` / `encode in.xml out.pkt` | the raw XML |
