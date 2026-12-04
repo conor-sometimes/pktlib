@@ -309,7 +309,8 @@ def _audit(net: Network) -> list[Problem]:
             problems.append(
                 Problem(f"{d.name} has {len(nets)} networks but no routing protocol or static route", d.name)
             )
-    problems += [Problem(text, *devices) for text, devices in _network_logic(net)]
+    so_far = [(str(p), p.devices) for p in problems]
+    problems += [Problem(text, *devices) for text, devices in _network_logic(net, so_far)]
     return problems
 
 

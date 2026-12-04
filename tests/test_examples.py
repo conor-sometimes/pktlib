@@ -139,6 +139,14 @@ def test_port_security_audit_flags_the_rogue_and_nothing_else(tmp_path, monkeypa
     assert found.startswith("SW1.FastEthernet0/3 has port security for 0060.2f11.2233") and "ROGUE" in found
 
 
+def test_redistribution_audit_flags_the_lab_lan_and_nothing_else(tmp_path, monkeypatch):
+    """RIP-B's LAB LAN is never advertised, on purpose."""
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(example("redistribution.py")), run_name="__main__")
+    (found,) = audit(pktlib.load(tmp_path / "redistribution.pkt"))
+    assert found.startswith("RIP-B.FastEthernet0/1 (172.31.0.0/24, with LAB-PC) isn't in any of RIP-B's")
+
+
 def test_datacentres_full_mesh(tmp_path, monkeypatch):
     """Five sites, every pair linked by serial; checked in Packet Tracer 8.2 on
     25 Oct: DUBLIN-BR FULL with all four other borders, pings to PARIS-WEB1

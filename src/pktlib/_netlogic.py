@@ -286,8 +286,9 @@ def _area(text: str) -> str:
     return text
 
 
-def check(net: Network) -> list[Found]:
-    """Every contradiction this module knows, in a stable order."""
+def check(net: Network, earlier: Iterable[Found] = ()) -> list[Found]:
+    """Every contradiction this module knows, in a stable order. `earlier` are the plain
+    audit's findings, so the model doesn't report a failure they already explain."""
     ios = {d.name: Ios.read(d) for d in net.devices if d.has_ios}
     links: dict[tuple[str, str], Port] = {}  # (device, port) -> the port at the far end
     for link in net.links:
@@ -301,9 +302,15 @@ def check(net: Network) -> list[Found]:
     found += _switching(net, ios, links)
     found += _hosts(net, ios, links)
     found += _ports_more(net, ios, links)
+    found += _channels(net, ios)
+    found += _third(net, ios, links)
     found += _routing(net, ios)
     found += _serial(net, ios)
     found += _icmp_both_ways(net, ios)
+    found = list(dict.fromkeys(found))
+    from ._netsim import check as _model_check  # it builds on this module
+
+    found += _model_check(net, ios, [*earlier, *found])
     return list(dict.fromkeys(found))
 
 
@@ -362,6 +369,17 @@ def _used_vlans(ios: dict[str, Ios], d: Device, links: dict[tuple[str, str], Por
         if voice:
             out[voice].append(f"{d.name}.{p.name}")
     return out
+
+
+def _vlan_db(net: Network, ios: dict[str, Ios], d: Device) -> set[int]:
+    """The VLANs a switch has: a VTP client's come from its server (same domain)."""
+    vtp = d.vtp
+    if vtp is not None and vtp.mode == "client" and vtp.domain:
+        for me in ios.values():
+            other = me.dev.vtp
+            if me.dev.kind in SWITCHES and other is not None and other.mode == "server" and other.domain == vtp.domain:
+                return set(me.dev.vlans) | set(d.vlans)
+    return set(d.vlans)
 
 
 def _switching(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]) -> list[Found]:
@@ -426,13 +444,18 @@ def _switching(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], P
             here = todo.pop()
             if here not in ios or (here != start and not _is_switch(ios, net.device(here))):
                 continue  # traffic doesn't cross a router
-            for other, mine, theirs in nodes[here]:
-                if {mine, theirs} == set(cut) or other in seen:
+            pair = {cut[0].device.name, cut[1].device.name}
+            for other, _mine, _theirs in nodes[here]:
+                # every cable between the same two switches counts as one: an EtherChannel,
+                # or parallel links STP blocks, are no second path
+                if {here, other} == pair or other in seen:
                     continue
                 seen.add(other)
                 todo.append(other)
         return seen
 
+    pruned: dict[tuple[str, str, str, int], tuple[list[str], list[str], list[str]]] = {}
+    lacking: dict[tuple[str, int], list[str]] = {}
     for a, b in sw_links + stick:
         left, right = side(a.device.name, (a, b)), side(b.device.name, (a, b))
         if left & right:
@@ -447,19 +470,36 @@ def _switching(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], P
         for p, q in ((a, b), (b, a)):
             if not _is_switch(ios, p.device):
                 continue
+            have = _vlan_db(net, ios, p.device)
+            for v in sorted(needed - have - {1}):
+                lkey = (p.device.name, v)
+                if lkey not in lacking:
+                    lacking[lkey] = sorted(set(on_left[v] + on_right[v]))
             allowed = ios[p.device.name].allowed(p.name)
             if allowed is None:
                 continue
             missing = sorted(needed - allowed[0])
             for v in missing:
-                where = sorted(set(on_left[v] + on_right[v]))
-                found.append(
-                    (
-                        f"{p.device.name}.{p.name} (`{allowed[1]}`) leaves out VLAN {v}, which is used on "
-                        f"both sides of its cable to {q.device.name}.{q.name}: {', '.join(where)}",
-                        (p.device.name, q.device.name),
-                    )
-                )
+                key = (p.device.name, q.device.name, allowed[1], v)
+                pruned.setdefault(key, ([], [], sorted(set(on_left[v] + on_right[v]))))
+                pruned[key][0].append(p.name)
+                pruned[key][1].append(q.name)
+    for (name, v), where in lacking.items():
+        found.append(
+            (
+                f"{name} has no VLAN {v} in its VLAN database, but VLAN {v} is used on both sides of it "
+                f"({', '.join(where)})",
+                (name,),
+            )
+        )
+    for (pd, qd, line, v), (ports_p, ports_q, where) in pruned.items():
+        if len(ports_p) == 1:
+            text = f"{pd}.{ports_p[0]} (`{line}`) leaves out VLAN {v}, which is used on both sides of its cable"
+            text += f" to {qd}.{ports_q[0]}: {', '.join(where)}"
+        else:
+            text = f"{pd}.{', '.join(ports_p)} (`{line}`) leave out VLAN {v}, which is used on both sides of their"
+            text += f" cables to {qd}.{', '.join(ports_q)}: {', '.join(where)}"
+        found.append((text, (pd, qd)))
 
     # 4. VTP: domain and password across trunks, between servers and clients
     for a, b in sw_links:
@@ -675,11 +715,14 @@ def _routing(net: Network, ios: dict[str, Ios]) -> list[Found]:
                 continue
             if any(_bgp_covers(p, iface.network) for p in me.runs("bgp")):
                 continue
+            mine = {i.ip for i, _u in me.addrs.values()}
             if any(
-                prefix.supernet_of(iface.network) if prefix.prefixlen <= iface.network.prefixlen else False
+                prefix.supernet_of(iface.network)
+                and len(ln.split()) > 4
+                and _ip(ln.split()[4]) in mine  # a static route pointing at this router
                 for other, them in ios.items()
                 if other != n
-                for prefix, _ln in them.statics
+                for prefix, ln in them.statics
             ):
                 continue
             kinds = " and ".join(sorted({NAMES[p.kind] for p in igps}))
@@ -1229,6 +1272,25 @@ def _pair_more(
                     devs,
                 )
             )
+    if kind == "ospf":
+        from ._netsim import _stub
+
+        (pa, area_a), (pb, area_b) = next(iter(cov[0].values())), next(iter(cov[1].values()))
+        sa, sb = _stub(pa, area_a), _stub(pb, area_b)
+        if area_a == area_b and sa != sb:
+            found.append(
+                (
+                    f"OSPF area {area_a} is {sa or 'normal'} on {an} but {sb or 'normal'} on {bn}, "
+                    f"across {side}: `area {area_a} {sa or sb}` has to be on both",
+                    devs,
+                )
+            )
+    if kind == "eigrp":
+        from ._netsim import _k
+
+        ka, kb = _k(next(iter(cov[0].values()))[0]), _k(next(iter(cov[1].values()))[0])
+        if ka != kb:
+            found.append((f"EIGRP K-values differ on {side}: {an} `metric weights {ka}`, {bn} `{kb}`", devs))
     for (n, ifname, _), (o, _oif, oip), theirs in ((ends[0], ends[1], cov[1]), (ends[1], ends[0], cov[0])):
         acl = _applied(routers[n], ifname, "in")
         entries = _acls(routers[n].dev).get(acl or "")
@@ -1322,4 +1384,173 @@ def _serial(net: Network, ios: dict[str, Ios]) -> list[Found]:
                     (a.device.name, b.device.name),
                 )
             )
+    return found
+
+
+# ---------------------------------------------------------------- third round: EtherChannel,
+# native tags on routers, layer 3 switches, switch management
+
+
+_LACP, _PAGP = {"active", "passive"}, {"auto", "desirable"}
+
+
+def _group(me: Ios, port: str) -> tuple[str, str] | None:
+    """(channel-group number, mode) of a member port, or None."""
+    for ln in me.body(port):
+        rest = _starts(ln, "channel-group")
+        if rest and len(rest) >= 3 and rest[0].isdigit() and rest[1].lower() == "mode":
+            return rest[0], rest[2].lower()
+    return None
+
+
+def _channels(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """EtherChannel members whose two ends can't bundle, and members that differ from their
+    Port-channel."""
+    found: list[Found] = []
+    bundles: dict[tuple[str, str, str, str, str, str, str], tuple[list[str], list[str]]] = {}
+    for a, b in _switch_links(net, ios):
+        ga, gb = _group(ios[a.device.name], a.name), _group(ios[b.device.name], b.name)
+        if ga is None and gb is None:
+            continue
+        ea, eb = f"{a.device.name}.{a.name}", f"{b.device.name}.{b.name}"
+        devs = (a.device.name, b.device.name)
+        if ga is None or gb is None:
+            inn, out = (ea, ga) if ga is not None else (eb, gb)
+            outside = eb if ga is not None else ea
+            assert out is not None
+            found.append(
+                (
+                    f"{inn} is in `channel-group {out[0]} mode {out[1]}`, but {outside} at the other end of its "
+                    "cable is in no channel-group",
+                    devs,
+                )
+            )
+            continue
+        ma, mb = ga[1], gb[1]
+        why = None
+        if (ma == "on") != (mb == "on"):
+            why = "`on` doesn't negotiate, and the other end waits for a protocol"
+        elif {ma, mb} <= _LACP | _PAGP and ({ma, mb} & _LACP) and ({ma, mb} & _PAGP):
+            why = "one end is LACP (active/passive), the other PAgP (desirable/auto)"
+        elif ma == mb == "passive":
+            why = "two LACP passive ends never start the negotiation"
+        elif ma == mb == "auto":
+            why = "two PAgP auto ends never start the negotiation"
+        if why:
+            key = (a.device.name, ga[0], ma, b.device.name, gb[0], mb, why)
+            bundles.setdefault(key, ([], []))
+            bundles[key][0].append(a.name)
+            bundles[key][1].append(b.name)
+    for (da, na, ma, db, nb, mb, why), (pa, pb) in bundles.items():
+        found.append(
+            (
+                f"EtherChannel mismatch: {da}.{', '.join(pa)} `channel-group {na} mode {ma}` and "
+                f"{db}.{', '.join(pb)} `channel-group {nb} mode {mb}`: {why}",
+                (da, db),
+            )
+        )
+    for name, me in ios.items():
+        if me.dev.kind not in SWITCHES:
+            continue
+        for port in me.bodies:
+            g = _group(me, port)
+            if g is None or f"Port-channel{g[0]}" not in me.bodies:
+                continue
+            po = f"Port-channel{g[0]}"
+            diffs = []
+            if me.mode(port) != me.mode(po):
+                diffs.append(f"mode {me.mode(port) or 'not set'} against {me.mode(po) or 'not set'}")
+            if me.native(port) != me.native(po):
+                diffs.append(f"native VLAN {me.native(port)} against {me.native(po)}")
+            ap, apo = me.allowed(port), me.allowed(po)
+            if (ap and ap[0]) != (apo and apo[0]):
+                diffs.append(
+                    f"`{ap[1] if ap else 'all VLANs allowed'}` against `{apo[1] if apo else 'all VLANs allowed'}`"
+                )
+            if diffs:
+                found.append((f"{name}.{port} differs from its {po}: {'; '.join(diffs)}", (name,)))
+    return found
+
+
+def _third(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]) -> list[Found]:
+    found: list[Found] = []
+    # a router tags VLAN N on a trunk whose native VLAN is N: the switch sends N untagged
+    for r, s in _stick_links(net, ios):
+        ir, isw = ios[r.device.name], ios[s.device.name]
+        if isw.mode(s.name) == "access":
+            continue
+        native = isw.native(s.name)
+        for tag, sub in ir.tags(r.name).items():
+            if tag == native and not (ir.dot1q(sub) or (0, False))[1]:
+                found.append(
+                    (
+                        f"{r.device.name}.{sub} expects VLAN {tag} tagged (`encapsulation dot1Q {tag}`), but "
+                        f"{s.device.name}.{s.name} has native VLAN {native}, which it sends untagged",
+                        (r.device.name, s.device.name),
+                    )
+                )
+    for name, me in ios.items():
+        d = me.dev
+        if d.kind not in SWITCHES:
+            continue
+        routing = any(ln.strip() == "ip routing" for ln in d.running_config)
+        # a switchport given an address; a routed port facing a trunk
+        for port in me.bodies:
+            if port not in d.ports:
+                continue
+            addressed = any(_starts(ln, "ip", "address") for ln in me.body(port))
+            if addressed and not me.routed(port):
+                found.append((f"{name}.{port} has `ip address` but is a switchport (no `no switchport`)", (name,)))
+            peer = links.get((name, port))
+            if me.routed(port) and peer is not None and peer.device.name in ios:
+                pi = ios[peer.device.name]
+                if _is_switch(ios, peer.device) and not pi.routed(peer.name) and pi.mode(peer.name) == "trunk":
+                    found.append(
+                        (
+                            f"{name}.{port} is a routed port (`no switchport`), but {peer.device.name}.{peer.name} "
+                            "at the other end is a trunk",
+                            (name, peer.device.name),
+                        )
+                    )
+        svis = [n for n, (_i, up) in me.addrs.items() if n.startswith("Vlan") and up]
+        routed = [p for p in me.addrs if p in d.ports and me.routed(p)]
+        if d.kind == "MultiLayerSwitch" and not routing and (len(svis) > 1 or routed):
+            users = sorted(
+                h.name
+                for h in net.devices
+                if not h.has_ios and h.gateway and any(str(me.addrs[n][0].ip) == h.gateway for n in svis + routed)
+            )
+            if users:
+                found.append(
+                    (
+                        f"{name} has no `ip routing`, but {', '.join(users)} use its interfaces as their gateway",
+                        (name,),
+                    )
+                )
+        # switch management: ip default-gateway on the management subnet, owned by someone
+        if not routing:
+            for ln in d.running_config:
+                words = ln.split()
+                if words[:2] != ["ip", "default-gateway"] or len(words) != 3 or (gw := _ip(words[2])) is None:
+                    continue
+                if not svis:
+                    continue
+                nets = [me.addrs[n][0].network for n in svis]
+                if not any(gw in n for n in nets):
+                    found.append(
+                        (
+                            f"{name}: `ip default-gateway {gw}` is outside its management subnet "
+                            f"({', '.join(str(n) for n in nets)})",
+                            (name,),
+                        )
+                    )
+                elif not any(gw == i.ip for other in ios.values() for i, _u in other.addrs.values()) and not any(
+                    _ip(w) == gw
+                    for other in ios.values()
+                    for b in other.bodies.values()
+                    for ln2 in b
+                    for w in ln2.split()[-1:]
+                    if ln2.split()[:1] in (["standby"], ["vrrp"], ["glbp"])
+                ):
+                    found.append((f"{name}: `ip default-gateway {gw}`: no device in the file has {gw}", (name,)))
     return found
