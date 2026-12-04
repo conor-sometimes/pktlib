@@ -10,8 +10,10 @@ import pktlib
 
 # PKTLIB_SCALE multiplies how many examples every random test runs: 1 for `just test`,
 # more for `just fuzz` and scripts/soak.py. Tests set their own count with examples(n).
+# No per-example deadline: shared CI runners (Windows above all) stall now and then, and a
+# 200 ms deadline turned those stalls into flaky failures (PRs 21 and 22, 4 Dec 2026).
 SCALE = max(1, int(os.environ.get("PKTLIB_SCALE", "1")))
-settings.register_profile("scaled", max_examples=100 * SCALE, deadline=None if SCALE > 1 else 200)
+settings.register_profile("scaled", max_examples=100 * SCALE, deadline=None)
 settings.load_profile("scaled")
 
 
