@@ -42,6 +42,7 @@ def test_fault_is_applied_to_the_student_copy_only(tmp_path):
         "PC2's port is shut",
         lambda n: n.device("SW1").config(["interface fa0/2", " shutdown"]),
         fixed=lambda n: port_up(n, "fa0/2"),
+        audit_says="SW1.FastEthernet0/2 is cabled but shut down",
     )
     lab.build(tmp_path / "lab")
     assert not port_up(pktlib.load(tmp_path / "lab.pkt"), "fa0/2")
@@ -87,6 +88,7 @@ def test_grade_a_fixed_file(tmp_path):
         "PC2's port is shut",
         lambda n: n.device("SW1").config(["interface fa0/2", " shutdown"]),
         fixed=lambda n: port_up(n, "fa0/2"),
+        audit_says="SW1.FastEthernet0/2 is cabled but shut down",
     )
     lab.build(tmp_path / "lab")
     assert lab.grade(tmp_path / "lab.pkt") == [("fault: PC2's port is shut", False, "check returned false")]
@@ -116,7 +118,8 @@ def test_fault_lab_example(tmp_path, monkeypatch):
     runpy.run_path(str(example("fault_lab.py")), run_name="__main__")
     assert audit(pktlib.load(tmp_path / "fault_lab_solution.pkt")) == []
     said = audit(pktlib.load(tmp_path / "fault_lab.pkt"))
-    assert len(said) == 1 and "Tech1's gateway" in said[0]
+    assert len(said) == 2 and "Tech1's gateway" in said[0]
+    assert said[1].startswith("Sales2 is on SW1.FastEthernet0/3 in VLAN 20, but its gateway 192.168.10.1")
 
 
 def test_build_writes_a_pka_grading_what_the_faults_broke(tmp_path):

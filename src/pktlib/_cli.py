@@ -6,7 +6,7 @@ pktlib info    in.pkt                devices, ports in use, links, addresses
                                      (a .pka: its items and tests; --answers adds
                                      the values, then the answer network)
 pktlib audit   in.pkt                what's wrong that can be seen in the file (exit 1 if anything)
-pktlib audit --hardening in.pkt     the same, plus security settings a marker checks
+pktlib audit --hardening in.pkt     the same, plus good practice a marker checks
                                      (a .pka: its answer network)
 pktlib dump    in.pkt  [out.py]      .pkt -> a Python script that rebuilds it
 """
@@ -149,7 +149,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("audit")
     p.add_argument("src", nargs="+")
     p.add_argument(
-        "--hardening", action="store_true", help="also security settings a marker checks (DTP, trunk ports, VTY SSH)"
+        "--hardening",
+        action="store_true",
+        help="also good practice a marker checks (DTP, trunk ports, VTY SSH, RIP auto-summary)",
     )
     sub.add_parser("log", help="list the commands typed in the file (Options > View Command Log)").add_argument("src")
     args = ap.parse_args(argv)

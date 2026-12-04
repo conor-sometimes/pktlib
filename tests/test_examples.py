@@ -122,6 +122,15 @@ def test_solar_system_is_clean_apart_from_pluto(tmp_path, monkeypatch):
     assert len([d for d in net.devices if d.kind == "Router"]) == 9  # 8 planets + mission control
 
 
+def test_vlans_trunks_audit_flags_the_pruned_vlan_and_nothing_else(tmp_path, monkeypatch):
+    """VLAN 30 is left off the SW1 to SW2 trunk on purpose (LAB2 can't reach LAB1)."""
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(example("vlans_trunks.py")), run_name="__main__")
+    found = audit(pktlib.load(tmp_path / "vlans_trunks.pkt"))
+    assert [p.split(" (")[0] for p in found] == ["SW1.GigabitEthernet0/1", "SW2.GigabitEthernet0/1"]
+    assert all("leaves out VLAN 30, which is used on both sides" in p for p in found)
+
+
 def test_datacentres_full_mesh(tmp_path, monkeypatch):
     """Five sites, every pair linked by serial; checked in Packet Tracer 8.2 on
     25 Oct: DUBLIN-BR FULL with all four other borders, pings to PARIS-WEB1

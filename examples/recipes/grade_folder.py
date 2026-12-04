@@ -39,6 +39,7 @@ lab.fault(
     brk=lambda n: n["SW1"].config("interface fa0/2\n switchport access vlan 20"),
     fixed=lambda n: n["SW1"]["fa0/2"].access_vlan == 10,
     find="`show vlan brief` on SW1",
+    audit_says="SALES2 is on SW1.FastEthernet0/2 in VLAN 20",
 )
 lab.fault(
     "TECH1's gateway is 10.0.20.254",

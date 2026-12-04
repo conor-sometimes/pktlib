@@ -58,6 +58,7 @@ lab.fault(
     brk=lambda n: n.device("SW1").config(["interface fa0/3", " switchport access vlan 20"]),
     fixed=lambda n: n["SW1"]["fa0/3"].access_vlan == 10,
     find="`show vlan brief` on SW1",
+    audit_says="Sales2 is on SW1.FastEthernet0/3 in VLAN 20",
 )
 lab.fault(
     "Tech1's default gateway is 192.168.20.254, not 192.168.20.1",

@@ -10,7 +10,10 @@ subnets, cabled ports left shut down, serial DCE ends with no clock rate,
 routers with more than one network and no routing at all, shared OSPF
 router-ids, router ports given their subnet's network or broadcast address, a
 subnet that overlaps another port's on the same router, or a VTY password under
-`security passwords min-length`.
+`security passwords min-length`; and, from `_netlogic`, config two devices disagree on
+(trunk against access, native VLAN, allowed VLANs, VTP, a host's VLAN or mask against its
+gateway, network statements, RIP version, OSPF area, passive-interface, redistribution,
+static next hops).
 A clean audit doesn't prove a ping works: still test in Packet Tracer.
 
 `audit(net, hardening=True)` (`pktlib audit --hardening`) also lists security settings a
@@ -18,7 +21,9 @@ marker looks for that the network runs fine without: a trunk port still carrying
 `switchport access vlan`, a trunk port (shut down or not) without `switchport nonegotiate`,
 and VTY lines on a device with an RSA key that don't say `transport input ssh`. These are
 marking points, not Packet Tracer behaviour: LAN Cybersecurity Assignment 2 (ATU, marked
-1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked.
+1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked. RIP version 2
+with auto-summary on is listed there too: it only breaks routing with discontiguous networks,
+which the audit doesn't judge, but labs ask for `no auto-summary`.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ from collections.abc import Iterable
 
 from ._iosconfig import blocks, refused
 from ._model import Device, Network
+from ._netlogic import SWITCHES
+from ._netlogic import check as _network_logic
 
 GIGABIT_ONLY = {"PT-REPEATER-NM-1CGE": "PT-REPEATER-NM-1CFE"}  # card -> the FastEthernet one to use
 
@@ -94,6 +101,13 @@ def hardening(net: Network) -> list[Problem]:
                 problems.append(
                     Problem(f"{d.name}.{name} is a trunk without `switchport nonegotiate`, so DTP is on{shut}", d.name)
                 )
+        for header, body in blocks(d.running_config):
+            # auto-summary only matters with discontiguous networks, which a file can't show
+            # on its own, but labs ask for `no auto-summary` with version 2 and markers look
+            v2 = any(ln.split() == ["version", "2"] for ln in body)
+            if header == "router rip" and v2 and not _says(body, "no", "auto-summary"):
+                text = f"{d.name}: `router rip` runs version 2 with auto-summary on (no `no auto-summary`)"
+                problems.append(Problem(text, d.name))
         if d.rsa_key is not None:
             for header, body in blocks(d.running_config):
                 if header.startswith("line vty") and not _says(body, "transport", "input", "ssh"):
@@ -238,8 +252,11 @@ def _audit(net: Network) -> list[Problem]:
     for link in net.links:
         pa, pb = link.ports
         (a, ap), (b, bp) = link.ends
-        for p in (pa, pb):
-            if p.device.has_ios and p.device.kind == "Router" and not p.up:
+        for p, other in ((pa, pb), (pb, pa)):
+            # switch ports only where they face a host: a shut switch-to-switch link can be
+            # a lab's way of breaking a loop
+            facing_host = p.device.kind in SWITCHES and not other.device.has_ios
+            if p.device.has_ios and (p.device.kind == "Router" or facing_host) and not p.up:
                 problems.append(Problem(f"{p.device.name}.{p.name} is cabled but shut down", p.device.name))
         ia, ib = _iface(pa.address), _iface(pb.address)
         if ia is not None and ib is not None:
@@ -275,6 +292,7 @@ def _audit(net: Network) -> list[Problem]:
             problems.append(
                 Problem(f"{d.name} has {len(nets)} networks but no routing protocol or static route", d.name)
             )
+    problems += [Problem(text, *devices) for text, devices in _network_logic(net)]
     return problems
 
 

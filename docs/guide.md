@@ -159,12 +159,36 @@ address, or a subnet overlapping another port's; and config Packet Tracer drops 
 reload, such as a VTY password under `security passwords min-length`. It reads the file
 only, so still test in Packet Tracer.
 
+It also compares what two devices say about the same thing and reports where they disagree:
+
+- switching: a switch link that is a trunk at one end and access at the other (or access at
+  both, in different VLANs); a native VLAN mismatch; a trunk's allowed list leaving out a VLAN
+  used on both sides of it (only where that trunk is the one path between them); a host's
+  access VLAN that isn't its gateway's dot1Q tag or SVI; a router's dot1Q sub-interfaces on
+  an access port; a VTP client's VLAN missing from its server's database, or a transparent
+  switch's from its own; VTP domain or password differing across a trunk between servers and
+  clients; a dot1Q tag no switch behind the router has; a shut sub-interface hosts use as their
+  gateway; a switch port cabled to a host and shut down.
+- hosts: a host whose network (address and mask) isn't its gateway interface's.
+- routing, between routers that share a subnet: RIP, OSPF or EIGRP on that link at one end
+  only (a missing `network` line or a wrong wildcard); RIP version, OSPF area or EIGRP AS
+  mismatch; `passive-interface` towards a neighbour. On one router: a LAN with hosts that none
+  of its protocols advertise (no `network` line, no `redistribute connected`, no other router's
+  static route to it); redistribution between RIP, OSPF and EIGRP in one direction only; routes
+  redistributed into RIP or EIGRP with no metric and no `default-metric`; a static route whose
+  next hop is in none of the router's subnets.
+
+Each message says what the file holds ("SW1.Fa0/1 (native 1) ... SW0.Fa0/1 (native 99)"), not
+what Packet Tracer will do about it.
+
 `pktlib.audit(net, hardening=True)` (`pktlib audit --hardening lab.pkt`) adds security
 settings a marker checks that the network runs fine without: a trunk port still carrying a
 `switchport access vlan`, any trunk port (shut down or not) without `switchport nonegotiate`,
 and VTY lines on a device with an RSA key that don't say `transport input ssh`. These came
 from a marked lab, not from Packet Tracer: they cost marks in a file whose pings and SSH
-login all worked.
+login all worked. It also lists `router rip` with `version 2` and no `no auto-summary`:
+auto-summary only breaks routing when a major network is split by another one, which the
+audit doesn't try to judge, but labs ask for it to be off.
 
 Also: `net.duplicate_macs()`, `net.duplicate_link_locals()`,
 `pktlib.refused(lines, model=None)` (config Packet Tracer drops; give the model,
