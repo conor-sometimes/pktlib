@@ -1701,7 +1701,15 @@ def _protocol_facts(net: Network, ios: dict[str, Ios]) -> list[Found]:
                     (a.device.name, b.device.name),
                 )
             )
-        if ea and eb and not ea & eb and key not in told:
+        # an addressed link both ends' EIGRP covers is reported by the per-subnet check (PT0801)
+        covered_both = (
+            a.name in ia.addrs
+            and b.name in ib.addrs
+            and ia.addrs[a.name][0].network == ib.addrs[b.name][0].network
+            and any(ia.covers(p, a.name, ia.addrs[a.name][0]) is not None for p in ia.runs("eigrp"))
+            and any(ib.covers(p, b.name, ib.addrs[b.name][0]) is not None for p in ib.runs("eigrp"))
+        )
+        if ea and eb and not ea & eb and key not in told and not covered_both:
             told.add(key)
             state = "" if a.name in ia.addrs and b.name in ib.addrs else " once the link is addressed"
             found.append(
@@ -1969,59 +1977,86 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
                     )
                 )
     # RIP auto-summary across a split classful network. Routers with subnets of a major
-    # network are joined when they share one of its subnets (cable or switch between them); the
-    # network is split if that leaves more than one piece, and only a router that summarises at
-    # a border (it has the major network and another one) can do harm.
+    # network are joined when they share one of its subnets (any of their addresses in it
+    # overlap, whatever the RIP network statements or masks say: a cable or switch sits between
+    # them). The network is split only if that leaves more than one piece AND some two pieces
+    # are reached from each other over other networks; only a router that summarises at a
+    # border (it has the major network and another one) can do harm. Version 1 always
+    # summarises at the classful boundary, `no auto-summary` or not.
     rip = {n: me for n, me in ios.items() if me.runs("rip")}
-    summarising = {
+    v1 = {n for n, me in rip.items() if all(me.rip_version(p) == 1 for p in me.runs("rip"))}
+    v2_auto = {
         n
         for n, me in rip.items()
-        if (
-            any(me.rip_version(p) == 2 for p in me.runs("rip"))
-            and not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
-        )
-        or all(me.rip_version(p) == 1 for p in me.runs("rip"))
+        if n not in v1
+        and any(me.rip_version(p) == 2 for p in me.runs("rip"))
+        and not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
     }
     covered: dict[str, list[ipaddress.IPv4Interface]] = {
         n: [i for i, _u in me.addrs.values() if any(me.covers(p, "", i) is not None for p in me.runs("rip"))]
         for n, me in rip.items()
     }
+    every: dict[str, list[ipaddress.IPv4Interface]] = {n: [i for i, _u in me.addrs.values()] for n, me in ios.items()}
     majors: dict[ipaddress.IPv4Network, set[str]] = defaultdict(set)
     for n, ifaces in covered.items():
         for i in ifaces:
             if i.network != _classful(i.ip):
                 majors[_classful(i.ip)].add(n)
-    for major, having in majors.items():
-        if len(having) < 2:
-            continue
-        u: dict[str, str] = {n: n for n in having}
 
-        def find(x: str, u: dict[str, str] = u) -> str:
+    def joined(names: list[str], major: ipaddress.IPv4Network, *, inside: bool) -> dict[str, str]:
+        """Union-find over `names`: two join when an interface of each overlaps, counting only
+        interfaces in `major` (inside) or only those outside it."""
+
+        def keep(i: ipaddress.IPv4Interface) -> bool:
+            return (i.ip in major) == inside
+
+        u = {n: n for n in names}
+
+        def find(x: str) -> str:
             while u[x] != x:
                 x = u[x]
             return x
 
-        subnets: dict[ipaddress.IPv4Network, set[str]] = defaultdict(set)
-        for n in having:
-            for i in covered[n]:
-                if i.ip in major:
-                    subnets[i.network].add(n)
-        for routers_ in subnets.values():
-            first, *rest = sorted(routers_)
-            for r in rest:
-                u[find(r)] = find(first)
+        for k, a in enumerate(names):
+            for b in names[k + 1 :]:
+                if any(i.network.overlaps(j.network) for i in every[a] if keep(i) for j in every[b] if keep(j)):
+                    u[find(b)] = find(a)
+        return {n: find(n) for n in names}
+
+    for major, having in majors.items():
+        if len(having) < 2:
+            continue
+        inside = sorted(n for n in every if any(i.ip in major for i in every[n]))
+        piece = joined(inside, major, inside=True)
         groups: dict[str, list[str]] = defaultdict(list)
         for n in sorted(having):
-            groups[find(n)].append(n)
+            groups[piece[n]].append(n)
         if len(groups) < 2:
             continue
-        culprits = sorted(n for n in having if n in summarising and any(i.ip not in major for i in covered[n]))
-        if culprits:
-            parts = " | ".join(", ".join(g) for g in groups.values())
+        # the pieces must reach each other over other networks, or nothing sits between them
+        outside = joined(sorted(every), major, inside=False)
+        reach: dict[str, set[str]] = defaultdict(set)
+        for root, members in groups.items():
+            for m in members:
+                reach[outside[m]].add(root)
+        if not any(len(roots) > 1 for roots in reach.values()):
+            continue
+        parts = " | ".join(", ".join(g) for g in groups.values())
+        border = [n for n in having if any(i.ip not in major for i in covered[n])]
+        if culprits := sorted(n for n in border if n in v2_auto):
             found.append(
                 (
                     f"{major} is split by other networks ({parts}), and {', '.join(culprits)} run RIP with "
                     "auto-summary on (no `no auto-summary`), so each advertises the whole of it",
+                    tuple(culprits),
+                )
+            )
+        if culprits := sorted(n for n in border if n in v1):
+            found.append(
+                (
+                    f"{major} is split by other networks ({parts}), and {', '.join(culprits)} run RIP "
+                    "version 1, which always summarises at the classful boundary, so each advertises "
+                    "the whole of it",
                     tuple(culprits),
                 )
             )

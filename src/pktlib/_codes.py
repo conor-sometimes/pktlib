@@ -1255,6 +1255,21 @@ CODES: list[Code] = [
         "Subnets of one classful network sit on routers separated by other networks, and RIP summarises them.",
     ),
     Code(
+        "PT0604",
+        "RIP",
+        "warning",
+        "RIP version 1 over a split classful network",
+        r"^(?P<major>\S+) is split by other networks .* run RIP version 1, which always summarises",
+        "",
+        (),
+        (
+            "version 1 is classful: it summarises at the boundary whatever `no auto-summary` says, so routes "
+            "to the far subnets get confused",
+        ),
+        ("on each router named: router rip / version 2 (and no auto-summary)",),
+        "Subnets of one classful network sit on routers separated by other networks, and RIP version 1 runs there.",
+    ),
+    Code(
         "PT0325",
         "switching, VLANs and VTP",
         "warning",

@@ -1,5 +1,6 @@
 """pktlib.audit and `pktlib audit`: problems are lines of text that know their devices."""
 
+import json
 import subprocess
 import sys
 
@@ -1364,6 +1365,47 @@ def test_rip_auto_summary_with_two_routers_sharing_one_subnet_of_the_major(net):
     assert not found(net, "is split by other networks")
 
 
+def test_rip_version_1_over_a_split_network_says_version_1_not_auto_summary(net):
+    """Found by a held-out lab: a v1 router with `no auto-summary` was told it lacked `no
+    auto-summary`. Version 1 always summarises, so the finding names version 1 and asks for
+    `version 2`."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    a.config(["router rip", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
+    b.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
+    text = "\n".join(audit(net))
+    assert "172.16.0.0/16 is split by other networks (A | B), and A run RIP version 1, which always summarises" in text
+    assert "no `no auto-summary`" not in text
+    p = next(p for p in audit(net) if "run RIP version 1" in p)
+    assert p.code == "PT0604"
+    assert any("version 2" in h for h in p.help)
+
+
+def test_rip_split_needs_another_network_between_the_pieces(net):
+    """Two routers whose shared /30 of the major network has mismatched masks (or isn't in a
+    `network` statement) still sit on one piece; and pieces nothing else connects aren't split
+    "by other networks"."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "172.16.0.1/30", "172.16.0.2/29"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    a["g0/2"].address, b["g0/2"].address = "192.168.1.1/24", "192.168.2.1/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0"])
+    assert not found(net, "is split by other networks")
+
+
+def test_rip_split_pieces_with_nothing_between_them_are_not_split(net):
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    a["g0/0"].address, b["g0/0"].address = "10.1.0.1/24", "10.2.0.1/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0"])
+    assert not found(net, "is split by other networks")
+
+
 # ---- one finding per cause
 
 
@@ -1387,6 +1429,80 @@ def test_a_switch_that_differs_from_every_neighbour_is_one_error():
     assert any(n.startswith("also: VTP domain mismatch") for n in p.notes)
     vtp = [(e.device, e.line) for e in p.evidence]
     assert ("SW0", "vtp domain OTHER") in vtp and ("SW1", "vtp domain LAB") in vtp
+
+
+def rip_chain(versions):
+    """Routers in a line over /30s, each with a /24 LAN, RIP with the given versions."""
+    net = pktlib.new(seed=11)
+    names = [chr(ord("A") + k) for k in range(len(versions))]
+    r = [net.router(n, "2911") for n in names]
+    for k in range(len(r) - 1):
+        r[k]["g0/1"].connect(r[k + 1]["g0/0"])
+        r[k]["g0/1"].address, r[k + 1]["g0/0"].address = f"10.0.{k}.1/30", f"10.0.{k}.2/30"
+    for k, (router, v) in enumerate(zip(r, versions, strict=True)):
+        router["g0/2"].address = f"192.168.{k}.1/24"
+        version = [" version 2"] if v == 2 else []
+        router.config(["router rip", *version, " network 10.0.0.0", f" network 192.168.{k}.0", " no auto-summary"])
+    return net
+
+
+def test_rip_version_blames_the_version_1_routers_not_the_odd_one_out():
+    """Found by a held-out lab: A (v1) - B (v2) - C (v1). A vote blamed B, the one router
+    that's right. Version 2 is the right value, so A and C are the culprits."""
+    net = rip_chain([1, 2, 1])
+    (p,) = [p for p in audit(net) if p.code == "PT0601"]
+    assert p.devices == ("A", "C")
+    assert p.help == ["on A, C: router rip / version 2"]
+    assert not any("B differs" in n for n in p.notes)
+    assert len(p.folded) == 1 and "C runs version 1" in p.folded[0]
+
+
+def test_one_rip_version_1_router_is_named_in_the_help():
+    net = rip_chain([2, 1])
+    (p,) = [p for p in audit(net) if p.code == "PT0601"]
+    assert p.devices == ("B",) and p.help == ["on B: router rip / version 2"]
+
+
+def test_no_vote_when_the_neighbours_disagree_with_each_other():
+    """A (AS 1) - B (AS 2) - C (AS 3): no clear odd one out, so each link is its own finding."""
+    net = pktlib.new(seed=12)
+    a, b, c = (net.router(n, "2911") for n in "ABC")
+    a["g0/1"].connect(b["g0/0"])
+    b["g0/1"].connect(c["g0/0"])
+    a["g0/1"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    b["g0/1"].address, c["g0/0"].address = "10.0.1.1/30", "10.0.1.2/30"
+    for r, asn in ((a, 1), (b, 2), (c, 3)):
+        r.config([f"router eigrp {asn}", " network 10.0.0.0"])
+    ps = [p for p in audit(net) if p.code in ("PT0801", "PT0803")]
+    assert len(ps) == 2 and not any(p.folded for p in ps)
+    net = pktlib.new(seed=12)
+    a, b, c = (net.router(n, "2911") for n in "ABC")
+    a["g0/1"].connect(b["g0/0"])
+    b["g0/1"].connect(c["g0/0"])
+    a["g0/1"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    b["g0/1"].address, c["g0/0"].address = "10.0.1.1/30", "10.0.1.2/30"
+    for r, asn in ((a, 1), (b, 2), (c, 1)):
+        r.config([f"router eigrp {asn}", " network 10.0.0.0"])
+    (p,) = [p for p in audit(net) if p.code in ("PT0801", "PT0803")]
+    assert p.notes[0] == "B differs from all 2 of its neighbours here" and len(p.folded) == 1
+
+
+def test_plain_and_json_list_every_grouped_fault():
+    from pktlib._diag import render_json, render_plain
+
+    net = rip_chain([1, 2, 1])
+    ps = audit(net)
+    under = sum(len(p.folded) for p in ps)
+    assert under >= 1
+    plain = render_plain(ps, "lab.pkt")
+    rows = [ln for ln in plain.splitlines() if ln.startswith("  x ")]
+    assert len(rows) == len(ps) + under
+    assert any("C runs version 1" in ln and "[grouped under PT0601:" in ln for ln in rows)
+    assert plain.splitlines()[-1] == f"{len(ps) + under} problem(s) in lab.pkt ({len(ps)} after grouping)"
+    objs = [json.loads(ln) for ln in render_json(ps, "lab.pkt").splitlines()]
+    assert len(objs) == len(ps) + under
+    grouped = [o for o in objs if o["grouped_under"]]
+    assert len(grouped) == under and all(o["evidence"] for o in grouped if o["code"] == "PT0601")
 
 
 def test_a_host_whose_subnet_differs_from_the_rest_of_its_lan():

@@ -258,8 +258,11 @@ PER_LINK = {"PT0303", "PT0312", "PT0313", "PT0315", "PT0601", "PT0701", "PT0702"
 
 def group(problems: list[Problem], hosts: set[str]) -> list[Problem]:
     """One finding per cause: a host's wrong address (a duplicate, a cable in two subnets, a
-    gateway outside it) is one error with the rest as notes, and a device that disagrees with
-    every neighbour on the same thing is one error, not one per link."""
+    gateway outside it) is one error with the rest grouped under it, and a device that
+    disagrees with every neighbour on the same thing is one error, not one per link. Where a
+    setting has a right value (RIP version 2) the routers with the wrong one are blamed, never
+    picked by vote; elsewhere a vote counts only when it's clear-cut (the odd device's
+    neighbours all agree with each other), or each link stands on its own."""
     gone: set[int] = set()
     for host in sorted(hosts):
         mine = [p for p in problems if p.code in HOST_ADDRESS and host in p.devices]
@@ -269,34 +272,86 @@ def group(problems: list[Problem], hosts: set[str]) -> list[Problem]:
         root = mine[0]
         for p in mine[1:]:
             if id(p) not in gone:
-                root.notes = [*root.notes, f"also: {p}"]
+                root.fold_in(p)
                 gone.add(id(p))
     by_code: dict[str, list[Problem]] = {}
     for p in problems:
         if p.code in PER_LINK and id(p) not in gone:
             by_code.setdefault(p.code, []).append(p)
-    for same in by_code.values():
+    for code, same in by_code.items():
+        if code in KNOWN_GOOD:
+            _blame_wrong_value(same, gone)
+            continue
         if len(same) < 2:
             continue
-        counts: dict[str, int] = {}
-        for p in same:
-            for d in p.devices:
-                counts[d] = counts.get(d, 0) + 1
-        odd, n = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
-        if n < 2:
-            continue
-        mine = [p for p in same if odd in p.devices]
-        root = mine[0]
-        root.notes = [f"{odd} differs from all {len(mine)} of its neighbours here", *root.notes]
-        for p in mine[1:]:
-            root.notes = [*root.notes, f"also: {p}"]
-            gone.add(id(p))
+        values = {id(p): v for p in same if (v := _link_values(p)) is not None}
+        taken: set[int] = set()
+        for odd in sorted({d for p in same for d in p.devices}):
+            mine = [p for p in same if odd in p.devices and id(p) in values and id(p) not in taken]
+            if len(mine) < 2:
+                continue
+            own = {values[id(p)][odd] for p in mine}
+            theirs = {v for p in mine for d, v in values[id(p)].items() if d != odd}
+            if len(own) != 1 or len(theirs) != 1 or own == theirs:
+                continue
+            root = mine[0]
+            root.notes = [f"{odd} differs from all {len(mine)} of its neighbours here", *root.notes]
+            for p in mine[1:]:
+                root.fold_in(p)
+                gone.add(id(p))
+            taken.update(id(p) for p in mine)
     return [p for p in problems if id(p) not in gone]
+
+
+# settings with a right value: the code, a pattern for "this device has the wrong one", and the fix
+KNOWN_GOOD = {"PT0601": (re.compile(r"(?:^|[:,] )(\S+) runs version 1\b"), "router rip / version 2", "RIP version 1")}
+
+
+def _blame_wrong_value(same: list[Problem], gone: set[int]) -> None:
+    """The routers with the wrong value are the culprits, however many neighbours share it:
+    one finding names them all, the per-link ones grouped under it."""
+    code = same[0].code
+    pattern, fix, wrong = KNOWN_GOOD[code]
+    culprits = sorted({m.group(1) for p in same for m in pattern.finditer(str(p))})
+    if not culprits:
+        return
+    root = same[0]
+    root.devices = tuple(culprits)
+    root.help = [f"on {', '.join(culprits)}: {fix}"]
+    if len(same) > 1:
+        verb = "runs" if len(culprits) == 1 else "run"
+        root.notes = [f"{', '.join(culprits)} {verb} {wrong}: the fault is there, not on its neighbours", *root.notes]
+    for p in same[1:]:
+        root.fold_in(p)
+        gone.add(id(p))
+
+
+_VALUE = re.compile(r"'([^']*)'|(\d+)")
+
+
+def _link_values(p: Problem) -> dict[str, tuple[str, ...]] | None:
+    """Each end's value from a per-link sentence ("A runs AS 10, B AS 20"), or None when the
+    sentence doesn't give one per end."""
+    g = p.groups
+    a, b = g.get("dev"), g.get("dev2")
+    if not a or not b or a == b:
+        return None
+    if "na" in g and "nb" in g:
+        return {a: (g["na"],), b: (g["nb"],)}
+    if ": " not in str(p):
+        return None
+    pieces = str(p).split(": ", 1)[1].split(", ")
+    if len(pieces) < 2 or not pieces[0].startswith(a + " ") or not pieces[1].startswith(b + " "):
+        return None
+    va, vb = (tuple(x or y for x, y in _VALUE.findall(pc[len(n) :])) for pc, n in ((pieces[0], a), (pieces[1], b)))
+    if not va or not vb:
+        return None
+    return {a: va, b: vb}
 
 
 def fold(problems: list[Problem]) -> list[Problem]:
     """Report a cause once: a host's gateway or reachability finding that follows from a
-    fault on the same host's router port goes in as a note on that fault."""
+    fault on the same host's router port is grouped under that fault."""
     roots = [p for p in problems if p.code in CAUSES]
     kept = []
     for p in problems:
@@ -304,7 +359,7 @@ def fold(problems: list[Problem]) -> list[Problem]:
             host = p.groups.get("host") or (p.devices[0] if p.devices else "")
             root = next((r for r in roots if host and host in r.devices and r is not p), None)
             if root is not None:
-                root.notes = [*root.notes, f"also: {p}"]
+                root.fold_in(p)
                 continue
         kept.append(p)
     return kept
@@ -391,14 +446,27 @@ def _wrap(s: str, cols: int, indent: int, *, raw_len: int) -> list[str]:
 
 
 def render_plain(problems: Sequence[Problem], path: str) -> str:
+    """One line per finding; a finding grouped under another gets its own line too, marked
+    with the one it's grouped under, so every fault is listed."""
     if not problems:
         return to_ascii(f"{path}: nothing found\n")
-    lines = "".join(f"  x {p}\n" for p in problems)
-    return to_ascii(f"{lines}{len(problems)} problem(s) in {path}\n")
+    lines = []
+    for p in problems:
+        lines.append(f"  x {p}\n")
+        lines.extend(f"  x {f} [grouped under {p.code}: {p.where}]\n" for f in p.folded)
+    extra = sum(len(p.folded) for p in problems)
+    tail = f" ({len(problems)} after grouping)" if extra else ""
+    return to_ascii(f"{''.join(lines)}{len(problems) + extra} problem(s) in {path}{tail}\n")
 
 
 def render_json(problems: Sequence[Problem], path: str) -> str:
-    return "".join(json.dumps(p.as_dict() | {"file": path}) + "\n" for p in problems)  # escaped: any console
+    """One object per finding, grouped ones included: each carries `grouped_under`, the
+    message of the finding it's grouped under (null for a finding that stands on its own)."""
+    out = []
+    for p in problems:
+        out.append(p.as_dict() | {"file": path, "grouped_under": None})
+        out.extend(f.as_dict() | {"file": path, "grouped_under": str(p)} for f in p.folded)
+    return "".join(json.dumps(o) + "\n" for o in out)  # escaped: any console
 
 
 __all__ = ["CONSEQUENCES", "Evidence", "annotate", "classify", "fold", "render_json", "render_plain", "render_pretty"]

@@ -121,6 +121,7 @@ SAMPLES = {
     "PT0708": "R3: `redistribute rip` under `router ospf 1` has no `subnets`, so subnets such as 10.0.12.0/24 stay out of OSPF",
     "PT0803": "EIGRP AS differs across the cable A.GigabitEthernet0/0 to B.GigabitEthernet0/0: A runs AS 10, B AS 20, so they won't become neighbours once the link is addressed",
     "PT0603": "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP with auto-summary on (no `no auto-summary`), so each advertises the whole of it",
+    "PT0604": "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP version 1, which always summarises at the classful boundary, so each advertises the whole of it",
     "PT0325": "ASW.Vlan99 (10.10.99.3/24), its management interface, is shut down, so ASW can't be reached (`ip default-gateway 10.10.99.1` is in its subnet)",
     "PT0326": "P4 is on SW1.FastEthernet0/4, which has no VLAN set (VLAN 1), while every other host on SW1 is in a VLAN of its own",
     "PT1006": "NONIC has no network card (no Ethernet port), so it can't be cabled",
@@ -215,7 +216,19 @@ def test_plain_output():
 def test_json_output():
     (line,) = render_json(native_mismatch(), "lab.pkt").splitlines()
     obj = json.loads(line)
-    assert set(obj) == {"code", "severity", "title", "message", "where", "devices", "evidence", "notes", "help", "file"}
+    assert set(obj) == {
+        "code",
+        "severity",
+        "title",
+        "message",
+        "where",
+        "devices",
+        "evidence",
+        "notes",
+        "help",
+        "file",
+        "grouped_under",
+    }
     assert obj["code"] == "PT0303" and obj["file"] == "lab.pkt" and obj["devices"] == ["SW0", "SW1"]
     assert all(set(e) == {"device", "line", "span", "label"} for e in obj["evidence"])
     assert all(isinstance(x, str) for x in obj["notes"] + obj["help"])

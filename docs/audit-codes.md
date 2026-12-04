@@ -619,6 +619,12 @@ Subnets of one classful network sit on routers separated by other networks, and 
 - why: each router advertises the whole classful network, so routes to the far subnets get confused
 - fix: on each router named: router rip / no auto-summary
 
+### PT0604: RIP version 1 over a split classful network (warning)
+
+Subnets of one classful network sit on routers separated by other networks, and RIP version 1 runs there.
+- why: version 1 is classful: it summarises at the boundary whatever `no auto-summary` says, so routes to the far subnets get confused
+- fix: on each router named: router rip / version 2 (and no auto-summary)
+
 ## PT03xx: switching, VLANs and VTP
 
 ### PT0325: a switch's management interface is shut (warning)

@@ -55,13 +55,17 @@ class Problem(str):
 
     devices: tuple[str, ...]
     evidence: list[Evidence]
+    folded: list[Problem]
     _notes: list[str] | None
+    _help: list[str] | None
 
     def __new__(cls, text: str, *devices: str) -> Problem:
         p = super().__new__(cls, text)
         p.devices = tuple(dict.fromkeys(devices))
         p.evidence = []
+        p.folded = []
         p._notes = None
+        p._help = None
         return p
 
     @property
@@ -106,9 +110,22 @@ class Problem(str):
     def help(self) -> list[str]:
         """What to type, naming the device; a line whose details the sentence doesn't give
         is left out when another line can stand in."""
+        if self._help is not None:
+            return self._help
         lines = [fill(h, self.groups) for h in self.code_entry.help]
         known = [ln for ln in lines if not any(f"<{k}>" in ln for k in ("src", "proc", "want"))]
         return known or lines[:1]
+
+    @help.setter
+    def help(self, value: list[str]) -> None:
+        self._help = list(value)
+
+    def fold_in(self, other: Problem) -> None:
+        """Group `other` under this finding: an "also:" note here, and `other` (with whatever
+        it had grouped under it) kept in `folded`, so plain and JSON output still list it."""
+        self.notes = [*self.notes, f"also: {other}"]
+        self.folded = [*self.folded, other, *other.folded]
+        other.folded = []
 
     def as_dict(self) -> dict[str, object]:
         """Every field, for `pktlib audit --format json`."""
@@ -226,7 +243,7 @@ def audit(net: Network, *, hardening: bool = False) -> list[Problem]:
         problems += _hardening(net)
         problems += [Problem(t, *d) for t, d in idle_origination(net)]
     problems = group(fold(problems), {d.name for d in net.devices if not d.has_ios})
-    annotate(net, problems)
+    annotate(net, [*problems, *(f for p in problems for f in p.folded)])
     return problems
 
 

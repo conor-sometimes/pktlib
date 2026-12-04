@@ -173,13 +173,17 @@ error: 1 error, 0 warnings in lab.pkt
 ```
 
 Errors come first, then warnings, then notes (`--hardening`). `--format plain` prints one
-line per finding, `--format json` one JSON object per line with every field. Colour is on
+line per finding, `--format json` one JSON object per line with every field. A finding grouped
+under another (one cause seen on several links) still gets its own line: plain marks it
+`[grouped under CODE: where]`, JSON sets `grouped_under` to the message it's grouped under
+(null otherwise), and the pretty report shows it as an `also:` note. Colour is on
 for a terminal unless `NO_COLOR` is set; `--color always|never` overrides it. `pktlib explain
 PT0303` says more about a code, and [audit-codes.md](audit-codes.md) lists them all. Exit
 codes are as before: 1 if anything was found.
 
 A `Problem` is still its sentence (a `str`), with `code`, `severity` ("error", "warning" or
-"note"), `heading`, `where`, `evidence` (device, line, caret span, label), `notes` and `help`.
+"note"), `heading`, `where`, `evidence` (device, line, caret span, label), `notes`, `help`
+and `folded` (the findings grouped under it).
 When one fault leaves a host without a working gateway (its router port has no address, is
 shut, or is in another VLAN), the host's own gateway finding goes in as a note on that fault
 instead of a line of its own.

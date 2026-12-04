@@ -22,6 +22,17 @@
   outside it) is one error with the rest as notes; a device that differs from every neighbour
   (VTP domain, native VLAN, K-values, ...) is one error, not one per link; routers missing a
   route for one reason are one finding. VTP findings show the VTP settings as evidence.
+  Where a setting has a right value (RIP version 2) the routers with the wrong one are blamed
+  and named in the help, never picked by a vote; elsewhere the odd one out is picked only when
+  its neighbours agree with each other, or each link stands on its own. Grouped findings stay
+  in `Problem.folded`, and `--format plain` and `--format json` list each of them too (plain
+  marks it `[grouped under CODE: where]`, JSON gives `grouped_under`), so no fault is lost.
+- RIP version 1 over a split classful network is its own finding (PT0604, "always summarises
+  at the classful boundary", help `version 2`), not "no `no auto-summary`". A network counts as
+  split only when its pieces reach each other over other networks; routers sharing a subnet of
+  it are one piece whatever their masks or `network` statements say.
+- The cable-level EIGRP AS finding (PT0803) no longer repeats PT0801 on a link both ends
+  already cover.
 - A host whose subnet differs from the other hosts on its LAN; OSPF area across a cable even
   when the addresses are broken.
 - Saved config: a configured device with nothing saved, a startup-config that differs from the
