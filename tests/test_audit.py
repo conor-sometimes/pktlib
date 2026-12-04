@@ -28,7 +28,11 @@ def test_cli_audit_exit_codes(tmp_path, net):
     ok = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(clean)], capture_output=True, text=True)
     assert ok.returncode == 0 and "nothing found" in ok.stdout
     run = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(bad)], capture_output=True, text=True)
-    assert run.returncode == 1 and "  x 10.0.0.5 is on more than one port" in run.stdout
+    assert run.returncode == 1 and "error[PT0104]: an address on more than one port" in run.stdout
+    plain = subprocess.run(
+        [sys.executable, "-m", "pktlib", "audit", "--format", "plain", str(bad)], capture_output=True, text=True
+    )
+    assert plain.returncode == 1 and "  x 10.0.0.5 is on more than one port" in plain.stdout
 
 
 def test_a_switch_only_lab_needs_no_gateway(net):
@@ -675,12 +679,12 @@ def test_ospf_timer_mismatch():
 
 def test_ospf_authentication_and_keys():
     net = routing_net()
-    for name, key in (("R3", "ATU2026"), ("R5", "atu2026")):
+    for name, key in (("R3", "LabKey"), ("R5", "labkey")):
         net.device(name).config(
             ["interface fa0/0", " ip ospf authentication message-digest", f" ip ospf message-digest-key 1 md5 {key}"]
         )
     assert found(net, "OSPF MD5 keys differ on R3.FastEthernet0/0 and R5.FastEthernet0/0")
-    edit(net.device("R5"), " ip ospf message-digest-key 1 md5 atu2026", " ip ospf message-digest-key 1 md5 ATU2026")
+    edit(net.device("R5"), " ip ospf message-digest-key 1 md5 labkey", " ip ospf message-digest-key 1 md5 LabKey")
     assert audit(net) == []
     edit(net.device("R5"), " ip ospf authentication message-digest", None)
     assert found(net, "OSPF authentication differs on R3.FastEthernet0/0 and R5.FastEthernet0/0")

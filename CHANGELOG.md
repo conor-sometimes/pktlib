@@ -4,6 +4,15 @@
 
 ### Added
 
+- `pktlib audit` prints findings like rustc: `error[PT0303]: title`, the location, the config
+  lines with carets under the bad token, `= note:` and `= help:` lines, errors first, and a
+  summary line. Colour on a terminal (`--color auto|always|never`, `NO_COLOR`);
+  `--format plain` (one line each, as before) and `--format json` (JSON lines).
+  `pktlib explain CODE`, and docs/audit-codes.md generated from the same table.
+- `Problem` gains `code`, `severity`, `heading`, `where`, `evidence`, `notes`, `help` and
+  `as_dict()`; it is still the sentence it was. A host's gateway finding that follows from a
+  fault on its router port is folded into that fault as a note.
+
 - `audit()` compares what two devices say about the same thing. Switching: trunk against
   access (or access in two VLANs) on a switch link, native VLAN mismatch, an allowed list
   leaving out a VLAN used beyond the trunk, a host's access VLAN against its gateway's dot1Q

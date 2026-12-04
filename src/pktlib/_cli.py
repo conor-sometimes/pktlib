@@ -8,26 +8,49 @@ pktlib info    in.pkt                devices, ports in use, links, addresses
 pktlib audit   in.pkt                what's wrong that can be seen in the file (exit 1 if anything)
 pktlib audit --hardening in.pkt     the same, plus good practice a marker checks
                                      (a .pka: its answer network)
+             --format pretty|plain|json   rustc-style (default), one line each, or JSON lines
+             --color auto|always|never    colour on a terminal unless NO_COLOR is set
+pktlib explain PT0303                what an audit code means and how to fix it
 pktlib dump    in.pkt  [out.py]      .pkt -> a Python script that rebuilds it
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import textwrap
 from pathlib import Path
 
 from ._audit import audit
 from ._codec import decode, encode
+from ._codes import by_code
+from ._diag import render_json, render_plain, render_pretty
 from ._errors import PktError
 from ._export import to_python
 from ._model import Network, load
 from .activity import Activity, activity_from_xml
 
 
+def _can_print(text: str) -> bool:
+    """Whether stdout can encode `text` (a Windows console is often cp1252, not UTF-8)."""
+    try:
+        text.encode(sys.stdout.encoding or "ascii")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
 def _out(path: str | None, data: bytes | str) -> None:
     if path is None:
-        sys.stdout.write(data if isinstance(data, str) else data.decode("utf-8", "replace"))
+        text = data if isinstance(data, str) else data.decode("utf-8", "replace")
+        try:
+            sys.stdout.write(text)
+        except UnicodeEncodeError:  # never stop on a character the console can't show
+            sys.stdout.flush()
+            enc = sys.stdout.encoding or "ascii"
+            sys.stdout.buffer.write(text.encode(enc, "replace"))
+            sys.stdout.flush()
     elif isinstance(data, str):
         Path(path).write_text(data, encoding="utf-8")
     else:
@@ -107,7 +130,15 @@ def _log(path: str) -> str:
     return "\n".join(lines) + f"\n{len(entries)} command(s)\n"
 
 
-def _audit_files(paths: list[str], *, hardening: bool = False) -> int:
+def _colour(choice: str) -> bool:
+    if choice == "always":
+        return True
+    if choice == "never" or os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def _audit_files(paths: list[str], *, hardening: bool = False, fmt: str = "pretty", color: str = "auto") -> int:
     """Audit each file; exit 1 if any has a problem or can't be read."""
     bad = 0
     for path in paths:
@@ -133,14 +164,29 @@ def _audit_files(paths: list[str], *, hardening: bool = False) -> int:
             print(f"pktlib: {path}: {e.strerror or e}", file=sys.stderr)
             bad += 1
             continue
-        lines = "".join(f"  x {p}\n" for p in found)
         if isinstance(opened, Activity):
             path = f"{path} (its answer network)"
-        _out(None, lines + (f"{len(found)} problem(s) in {path}\n" if found else f"{path}: nothing found\n"))
+        if fmt == "json":
+            _out(None, render_json(found, path))
+        elif fmt == "plain":
+            _out(None, render_plain(found, path))
+        else:
+            _out(None, render_pretty(found, path, colour=_colour(color), ascii_only=not _can_print("⇄")))
         bad += bool(found)
     if len(paths) > 1:
         _out(None, f"{len(paths) - bad} of {len(paths)} files clean\n")
     return 1 if bad else 0
+
+
+def _explain(code: str) -> int:
+    c = by_code(code)
+    if c is None:
+        print(f"pktlib: no audit code {code!r} (codes look like PT0303; see docs/audit-codes.md)", file=sys.stderr)
+        return 1
+    lines = [f"{c.code}: {c.title} ({c.severity}, {c.family})", "", textwrap.fill(c.explain, 88), ""]
+    lines += [f"Why: {n}" for n in c.notes] + [f"Fix: {h}" for h in c.help]
+    _out(None, "\n".join(lines) + "\n")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -164,6 +210,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="also good practice a marker checks (DTP, trunk ports, VTY SSH, RIP auto-summary)",
     )
+    p.add_argument("--format", choices=("pretty", "plain", "json"), default="pretty", help="how to print findings")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="colour (auto: on a terminal)")
+    sub.add_parser("explain", help="what an audit code means and how to fix it").add_argument("src", metavar="CODE")
     sub.add_parser("log", help="list the commands typed in the file (Options > View Command Log)").add_argument("src")
     args = ap.parse_args(argv)
 
@@ -177,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "info":
             _out(None, _info(args.src, answers=args.answers))
         elif args.cmd == "audit":
-            return _audit_files(args.src, hardening=args.hardening)
+            return _audit_files(args.src, hardening=args.hardening, fmt=args.format, color=args.color)
+        elif args.cmd == "explain":
+            return _explain(args.src)
         elif args.cmd == "log":
             _out(None, _log(args.src))
         elif args.cmd == "dump":
