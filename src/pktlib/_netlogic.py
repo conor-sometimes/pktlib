@@ -2011,6 +2011,10 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
             return (i.ip in major) == inside
 
         u = {n: n for n in names}
+        if not inside:
+            # outside the major network, the cabling joins too, whatever the links' addressing
+            # or state (a broken link between pieces doesn't stop them being split by it)
+            u.update({d.name: d.name for d in net.devices})
 
         def find(x: str) -> str:
             while u[x] != x:
@@ -2021,6 +2025,20 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
             for b in names[k + 1 :]:
                 if any(i.network.overlaps(j.network) for i in every[a] if keep(i) for j in every[b] if keep(j)):
                     u[find(b)] = find(a)
+        if not inside:
+            for link in net.links:
+                try:
+                    pa, pb = link.ports
+                except PktError:
+                    continue
+                if any(
+                    (me := ios.get(pt.device.name)) is not None
+                    and pt.name in me.addrs
+                    and me.addrs[pt.name][0].ip in major
+                    for pt in (pa, pb)
+                ):
+                    continue
+                u[find(pb.device.name)] = find(pa.device.name)
         return {n: find(n) for n in names}
 
     for major, having in majors.items():

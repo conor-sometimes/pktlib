@@ -1406,6 +1406,31 @@ def test_rip_split_pieces_with_nothing_between_them_are_not_split(net):
     assert not found(net, "is split by other networks")
 
 
+def test_rip_split_is_judged_by_cabling_when_the_links_between_are_broken(net):
+    """Found by a held-out lab: A - B - C - D - E on serials in 200.100.x, 172.20.1.0/24 on A
+    and 172.20.2.0/24 on E, with the A-B and D-E links misaddressed. The split stands: the
+    cables join the pieces only through other networks."""
+    r = [net.router(n, "1841+WIC-2T") for n in "ABCDE"]
+    addrs = [
+        ("200.100.1.1/30", "200.100.1.6/30"),
+        ("200.100.2.1/30", "200.100.2.2/30"),
+        ("200.100.3.1/30", "200.100.3.2/30"),
+        ("200.100.4.1/30", "200.100.4.9/30"),
+    ]
+    for k, (x, y) in enumerate(addrs):
+        r[k]["s0/0/1"].connect(r[k + 1]["s0/0/0"])
+        r[k]["s0/0/1"].address, r[k + 1]["s0/0/0"].address = x, y
+    r[0]["fa0/0"].address, r[4]["fa0/0"].address = "172.20.1.1/24", "172.20.2.1/24"
+    r[0].config(["router rip", " version 2", " network 200.100.1.0", " network 172.20.0.0"])
+    for k in (1, 2, 3):
+        r[k].config(
+            ["router rip", " version 2", f" network 200.100.{k}.0", f" network 200.100.{k + 1}.0", " no auto-summary"]
+        )
+    r[4].config(["router rip", " network 200.100.4.0", " network 172.20.0.0"])
+    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and A run RIP with auto-summary on")
+    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and E run RIP version 1")
+
+
 # ---- one finding per cause
 
 

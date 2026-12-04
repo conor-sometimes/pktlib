@@ -29,7 +29,8 @@
   marks it `[grouped under CODE: where]`, JSON gives `grouped_under`), so no fault is lost.
 - RIP version 1 over a split classful network is its own finding (PT0604, "always summarises
   at the classful boundary", help `version 2`), not "no `no auto-summary`". A network counts as
-  split only when its pieces reach each other over other networks; routers sharing a subnet of
+  split only when the cabling joins its pieces through other networks (whatever those links'
+  addressing or state); routers sharing a subnet of
   it are one piece whatever their masks or `network` statements say.
 - The cable-level EIGRP AS finding (PT0803) no longer repeats PT0801 on a link both ends
   already cover.
