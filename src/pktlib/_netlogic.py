@@ -13,6 +13,13 @@ that hosts rely on.
 
 Hosts: a host whose network (address and mask) differs from its gateway interface's.
 
+Second round (harder troubleshooting files): DTP that can't form a trunk, BPDU guard facing a
+switch, port security locking out the host on the cable, a sub-interface on an uncabled port,
+`vtp mode` text against the saved mode, serial encapsulation, OSPF timers and authentication,
+ACLs that drop a neighbour's routing packets or pass echo but not echo-reply, redistribution
+from a missing process or at RIP's hop limit, static routes to nobody or pointing back. ACLs
+are read only for those; one that denies on purpose is policy, not a contradiction.
+
 Routing: a link both routers run RIP, OSPF or EIGRP on where only one side's network
 statements cover it, RIP version mismatch, passive-interface towards a neighbour, OSPF
 area or EIGRP AS mismatch, a router LAN with hosts that no routing protocol advertises,
@@ -25,7 +32,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from ._errors import FileFormatError, PktError
@@ -147,13 +154,19 @@ class Ios:
         return any(_starts(ln, "no", "switchport") == [] for ln in self.body(port))
 
     def mode(self, port: str) -> str | None:
-        """'trunk', 'access' or None (not set: the switch negotiates)."""
+        """'trunk', 'access', 'dynamic auto', 'dynamic desirable' or None (not set)."""
         mode = None
         for ln in self.body(port):
-            rest = _starts(ln, "switchport", "mode")
-            if rest and len(rest) == 1:
-                mode = next((m for m in ("trunk", "access") if m.startswith(rest[0].lower())), None)
+            rest = [w.lower() for w in _starts(ln, "switchport", "mode") or []]
+            if len(rest) == 1:
+                mode = next((m for m in ("trunk", "access") if m.startswith(rest[0])), None)
+            elif len(rest) == 2 and "dynamic".startswith(rest[0]):
+                mode = next((f"dynamic {m}" for m in ("auto", "desirable") if m.startswith(rest[1])), None)
         return mode
+
+    def says(self, port: str, *want: str) -> bool:
+        """The interface has the line `want` exactly (IOS shorthand allowed)."""
+        return any(_starts(ln, *want) == [] for ln in self.body(port))
 
     def _number(self, port: str, *want: str) -> int | None:
         found = None
@@ -287,7 +300,10 @@ def check(net: Network) -> list[Found]:
     found: list[Found] = []
     found += _switching(net, ios, links)
     found += _hosts(net, ios, links)
+    found += _ports_more(net, ios, links)
     found += _routing(net, ios)
+    found += _serial(net, ios)
+    found += _icmp_both_ways(net, ios)
     return list(dict.fromkeys(found))
 
 
@@ -543,7 +559,9 @@ def _hosts(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]
     # gateway address -> (device, interface, the subnet it's in there)
     owners: dict[ipaddress.IPv4Address, tuple[str, str, ipaddress.IPv4Interface]] = {}
     for name, me in ios.items():
-        for ifname, (iface, _up) in me.addrs.items():
+        for ifname, (iface, up) in me.addrs.items():
+            if not up and ifname in me.dev.ports and (name, ifname) not in links:
+                continue  # shut with no cable: it isn't anyone's gateway
             owners.setdefault(iface.ip, (name, ifname, iface))
             for ln in me.body(ifname):
                 words = ln.split()
@@ -588,12 +606,18 @@ def _hosts(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]
                 si = ios[sw.device.name]
                 tag = me.dot1q(ifname)
                 svi = int(ifname[4:]) if ifname.startswith("Vlan") and ifname[4:].isdigit() else None
-                gvlan = tag[0] if tag else svi
+                gvlan, where = (tag[0] if tag else svi), gws
+                gsw = links.get((rname, ifname))  # a router port cabled straight to an access port
+                if gvlan is None and gsw is not None and gsw.device.name in ios and _is_switch(ios, gsw.device):
+                    gi = ios[gsw.device.name]
+                    if not gi.routed(gsw.name) and gi.mode(gsw.name) != "trunk":
+                        gvlan = gi.access_vlan(gsw.name)
+                        where = f"{gws}, on {gsw.device.name}.{gsw.name}"
                 if gvlan is not None and si.mode(sw.name) != "trunk" and si.access_vlan(sw.name) != gvlan:
                     found.append(
                         (
                             f"{d.name} is on {sw.device.name}.{sw.name} in VLAN {si.access_vlan(sw.name)}, "
-                            f"but its gateway {gw} ({gws}) is in VLAN {gvlan}",
+                            f"but its gateway {gw} ({where}) is in VLAN {gvlan}",
                             (d.name, sw.device.name, rname),
                         )
                     )
@@ -699,16 +723,106 @@ def _routing(net: Network, ios: dict[str, Ios]) -> list[Found]:
                         (f"{n}: `{ln.strip()}` under {proc.label} has no metric, and no default-metric is set", (n,))
                     )
 
-    # static routes whose next hop isn't on any of the router's subnets
+    # redistribute from a process the router doesn't have; RIP seed metrics at the hop limit
+    for n, me in routers.items():
+        for proc in me.procs:
+            for ln in proc.body:
+                rest = _starts(ln, "redistribute")
+                if not rest or len(rest) < 2 or rest[0].lower() not in ("ospf", "eigrp", "bgp"):
+                    continue
+                if rest[1].isdigit() and not any(p.kind == rest[0].lower() and p.ident == rest[1] for p in me.procs):
+                    have = ", ".join(p.label for p in me.runs(rest[0].lower())) or "none"
+                    found.append(
+                        (
+                            f"{n}: `{ln.strip()}` under {proc.label}, but {n} has no `router {rest[0]} {rest[1]}` "
+                            f"(it has: {have})",
+                            (n,),
+                        )
+                    )
+        for proc in me.runs("rip"):
+            for ln in proc.body:
+                words = ln.split()
+                metric = None
+                if words[:1] == ["default-metric"] and len(words) == 2 and words[1].isdigit():
+                    metric = int(words[1])
+                elif words[:1] == ["redistribute"] and "metric" in words[:-1]:
+                    m = words[words.index("metric") + 1]
+                    metric = int(m) if m.isdigit() else None
+                if metric is not None and metric >= 15:
+                    found.append(
+                        (
+                            f"{n}: `{ln.strip()}` under `router rip` starts those routes at {metric} hops, "
+                            "and RIP counts 16 as unreachable",
+                            (n,),
+                        )
+                    )
+
+    # static routes: next hop off every subnet, on a subnet where nobody has it, or back
+    # towards a router that can only reach the network through this one
+    everyone: set[ipaddress.IPv4Address] = set()
+    for d in net.devices:
+        lan = _ip(d.engine.findtext("LAN_IP_ADDRESS") or "")
+        if lan:
+            everyone.add(lan)
+        for p in d if not d.has_ios else []:
+            if p.address:
+                with contextlib.suppress(ValueError):
+                    everyone.add(ipaddress.IPv4Interface(p.address).ip)
+    for me in ios.values():
+        for ifname, (iface, _up) in me.addrs.items():
+            everyone.add(iface.ip)
+            for ln in me.body(ifname):
+                words = ln.split()
+                if (words[:1] in (["standby"], ["vrrp"], ["glbp"]) or words[-1:] == ["secondary"]) and words:
+                    for w in words:
+                        if (ip := _ip(w)) is not None:
+                            everyone.add(ip)
+    dhcp = any(not d.has_ios and d.dhcp for d in net.devices)
+    neighbours: dict[str, set[str]] = defaultdict(set)  # every IOS device, routing protocol or not
+    on_net: dict[ipaddress.IPv4Network, set[str]] = defaultdict(set)
+    for m, them in ios.items():
+        for iface, up in them.addrs.values():
+            if up:
+                on_net[iface.network].add(m)
+    for names in on_net.values():
+        for m in names:
+            neighbours[m] |= names - {m}
+    owner_of = {iface.ip: n for n, me in ios.items() for iface, _up in me.addrs.values()}
     for n, me in ios.items():
         nets = me.connected()
-        for _prefix, line in me.statics:
+        for prefix, line in me.statics:
             words = line.split()
             hop = _ip(words[4])
             if hop is None:
                 continue  # an exit interface (maybe with a next hop on it)
             if not any(hop in subnet for subnet, _i in nets):
                 found.append((f"{n}: `{line}`: next hop {hop} isn't in any of {n}'s subnets", (n,)))
+                continue
+            if hop not in everyone and not dhcp:
+                found.append((f"{n}: `{line}`: no device in the file has the next hop {hop}", (n,)))
+                continue
+            via = owner_of.get(hop)
+            if via is None or via == n or prefix.prefixlen == 0:
+                continue
+            owners = {
+                m for m, them in ios.items() for iface, _u in them.addrs.values() if iface.network.overlaps(prefix)
+            }
+            if not owners or n in owners or via in owners:
+                continue
+            seen, todo = {via, n}, [via]
+            while todo:
+                here = todo.pop()
+                for other in neighbours[here] - seen:
+                    seen.add(other)
+                    todo.append(other)
+            if not seen & owners - {n}:
+                found.append(
+                    (
+                        f"{n}: `{line}` sends {prefix} to {via}, which can only reach it back through {n} "
+                        f"(it's on {', '.join(sorted(owners))})",
+                        (n, via),
+                    )
+                )
     return found
 
 
@@ -761,6 +875,7 @@ def _pair(
                 )
         if not cov[0] or not cov[1]:
             continue
+        found += _pair_more(routers, kind, subnet, (a, b), cov)
         side = f"{a[0]}.{a[1]} and {b[0]}.{b[1]} ({subnet})"
         if kind == "ospf":
             areas = [{area for _p, area in c.values()} for c in cov]
@@ -803,4 +918,408 @@ def _pair(
                             devs,
                         )
                     )
+    return found
+
+
+# ---------------------------------------------------------------- more switching
+
+
+def _mac(text: str) -> str:
+    return "".join(c for c in text.lower() if c in "0123456789abcdef")
+
+
+def _ports_more(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]) -> list[Found]:
+    """DTP that can't form a trunk, BPDU guard facing a switch, port security that locks out
+    the host on the cable, sub-interfaces on an uncabled port, VTP mode text against <VTP>."""
+    found: list[Found] = []
+    for a, b in _switch_links(net, ios):
+        ia, ib = ios[a.device.name], ios[b.device.name]
+        ma, mb = ia.mode(a.name), ib.mode(b.name)
+        ea, eb = f"{a.device.name}.{a.name}", f"{b.device.name}.{b.name}"
+        devs = (a.device.name, b.device.name)
+        if ma == mb == "dynamic auto":
+            found.append((f"{ea} and {eb} are both `switchport mode dynamic auto`: neither end asks for a trunk", devs))
+        for (p, mp, ip_), (q, mq, _iq) in (((a, ma, ia), (b, mb, ib)), ((b, mb, ib), (a, ma, ia))):
+            if mp == "trunk" and ip_.says(p.name, "switchport", "nonegotiate") and (mq or "").startswith("dynamic"):
+                found.append(
+                    (
+                        f"{p.device.name}.{p.name} is a trunk with `switchport nonegotiate` (no DTP), but "
+                        f"{q.device.name}.{q.name} is `switchport mode {mq}`, which waits for DTP to make it a trunk",
+                        devs,
+                    )
+                )
+    for name, me in ios.items():
+        d = me.dev
+        if d.kind not in SWITCHES:
+            continue
+        for p in d:
+            peer = links.get((name, p.name))
+            if peer is None:
+                continue
+            here = f"{name}.{p.name}"
+            if me.says(p.name, "spanning-tree", "bpduguard", "enable") and peer.device.kind in SWITCHES:
+                found.append(
+                    (
+                        f"{here} has `spanning-tree bpduguard enable` but is cabled to {peer.device.name}.{peer.name}, "
+                        "a switch, which sends BPDUs",
+                        (name, peer.device.name),
+                    )
+                )
+            if peer.device.has_ios or not me.says(p.name, "switchport", "port-security"):
+                continue
+            macs, most, violation = [], 1, "shutdown"
+            for ln in me.body(p.name):
+                rest = _starts(ln, "switchport", "port-security")
+                if not rest:
+                    continue
+                low = [w.lower() for w in rest]
+                if low[0] == "mac-address" and len(low) >= 2 and _mac(low[-1]) and len(_mac(low[-1])) == 12:
+                    macs.append(rest[-1])
+                elif low[0] == "maximum" and len(low) == 2 and low[1].isdigit():
+                    most = int(low[1])
+                elif low[0] == "violation" and len(low) == 2:
+                    violation = low[1]
+            host = _mac(peer.mac)
+            if len(macs) >= most and host and host not in {_mac(m) for m in macs}:
+                found.append(
+                    (
+                        f"{here} has port security for {', '.join(macs)} (maximum {most}, violation {violation}), "
+                        f"but {peer.device.name} on its cable is {peer.mac}",
+                        (name, peer.device.name),
+                    )
+                )
+    for name, me in ios.items():
+        d = me.dev
+        for sub in me.bodies:
+            parent = sub.split(".")[0]
+            if "." not in sub or sub not in me.addrs or parent not in d.ports or links.get((name, parent)):
+                continue
+            tag = me.dot1q(sub)
+            vlan = f"VLAN {tag[0]}, " if tag else ""
+            found.append(
+                (
+                    f"{name}.{sub} ({vlan}{me.addrs[sub][0].with_prefixlen}) is on {parent}, which has no cable",
+                    (name,),
+                )
+            )
+        if d.kind in SWITCHES and d.vtp is not None and d.vtp.mode:
+            for ln in d.running_config:
+                words = ln.split()
+                if len(words) == 3 and words[:2] == ["vtp", "mode"] and words[2] != d.vtp.mode:
+                    found.append(
+                        (
+                            f"{name}'s config says `vtp mode {words[2]}`, but the VTP mode saved for it (the one "
+                            f"Packet Tracer runs) is {d.vtp.mode}",
+                            (name,),
+                        )
+                    )
+    return found
+
+
+# ---------------------------------------------------------------- access lists
+
+
+PROTOS = {"ip": None, "icmp": 1, "tcp": 6, "udp": 17, "eigrp": 88, "ospf": 89, "gre": 47, "esp": 50, "ahp": 51}
+PORT_NAMES = {"rip": 520, "www": 80, "telnet": 23, "ftp": 21, "smtp": 25, "domain": 53, "bootps": 67}
+PORT_NAMES |= {"bootpc": 68, "tftp": 69, "pop3": 110, "snmp": 161, "ntp": 123, "22": 22}
+ICMP = {"echo": 8, "echo-reply": 0, "unreachable": 3, "time-exceeded": 11, "redirect": 5, "traceroute": 30}
+
+
+@dataclass(frozen=True)
+class Packet:
+    proto: int
+    src: ipaddress.IPv4Address
+    dst: ipaddress.IPv4Address
+    dport: int = 0
+    sport: int = 0
+    icmp: int = -1
+
+
+class Unknown(Exception):
+    """An ACL line this reader doesn't follow: no verdict rather than a wrong one."""
+
+
+def _addr(words: list[str]) -> tuple[Callable[[ipaddress.IPv4Address], bool], list[str]]:
+    if not words:
+        raise Unknown
+    if words[0] == "any":
+        return (lambda ip: True), words[1:]
+    if words[0] == "host" and len(words) > 1 and (h := _ip(words[1])):
+        return (lambda ip, h=h: ip == h), words[2:]
+    a = _ip(words[0])
+    if a is None:
+        raise Unknown
+    w = _ip(words[1]) if len(words) > 1 else None
+    if w is None:  # a standard ACL's bare address is a host
+        return (lambda ip, a=a: ip == a), words[1:]
+    return (lambda ip, a=a, w=words[1]: _wild_match(ip, str(a), w)), words[2:]
+
+
+def _port(words: list[str]) -> tuple[Callable[[int], bool], list[str]]:
+    if not words or words[0] not in ("eq", "neq", "lt", "gt", "range"):
+        return (lambda n: True), words
+
+    def num(w: str) -> int:
+        if w.isdigit():
+            return int(w)
+        if w in PORT_NAMES:
+            return PORT_NAMES[w]
+        raise Unknown
+
+    op = words[0]
+    if op == "range":
+        lo, hi = num(words[1]), num(words[2])
+        return (lambda n: lo <= n <= hi), words[3:]
+    v = num(words[1])
+    test = {"eq": lambda n: n == v, "neq": lambda n: n != v, "lt": lambda n: n < v, "gt": lambda n: n > v}[op]
+    return test, words[2:]
+
+
+def _entry(words: list[str], *, standard: bool) -> tuple[bool, Callable[[Packet], bool]]:
+    """One ACL line after its name -> (permit?, matches)."""
+    words = [w.lower() for w in words]
+    if words and words[0].isdigit():  # a sequence number in a named ACL
+        words = words[1:]
+    if not words or words[0] not in ("permit", "deny"):
+        raise Unknown
+    permit, words = words[0] == "permit", words[1:]
+    if standard:
+        src, rest = _addr(words)
+        if rest and rest != ["log"]:
+            raise Unknown
+        return permit, lambda p: src(p.src)
+    if not words:
+        raise Unknown
+    proto_word = words[0]
+    proto = int(proto_word) if proto_word.isdigit() else PROTOS.get(proto_word, -2)
+    if proto == -2:
+        raise Unknown
+    src, words = _addr(words[1:])
+    sport, words = _port(words) if proto in (6, 17) else ((lambda n: True), words)
+    dst, words = _addr(words)
+    dport, words = _port(words) if proto in (6, 17) else ((lambda n: True), words)
+    icmp = -1
+    if proto == 1 and words and words[0] in ICMP:
+        icmp, words = ICMP[words[0]], words[1:]
+    elif proto == 1 and words and words[0].isdigit():
+        icmp, words = int(words[0]), words[1:]
+    if [w for w in words if w != "log"]:
+        raise Unknown  # established, tos, a second icmp code...
+
+    def match(p: Packet) -> bool:
+        return (
+            (proto is None or p.proto == proto)
+            and src(p.src)
+            and dst(p.dst)
+            and sport(p.sport)
+            and dport(p.dport)
+            and (icmp < 0 or p.icmp == icmp)
+        )
+
+    return permit, match
+
+
+def _acls(d: Device) -> dict[str, list[tuple[bool, Callable[[Packet], bool]]] | None]:
+    """ACL name -> its entries in order, or None if any line is beyond this reader."""
+    raw: dict[str, list[tuple[bool, list[str]]]] = defaultdict(list)  # name -> [(standard, words)]
+    for header, body in blocks(d.running_config):
+        words = header.split()
+        if len(words) >= 3 and words[0] == "access-list" and words[1].isdigit():
+            n = int(words[1])
+            raw[words[1]].append((n < 100 or 1300 <= n <= 1999, words[2:]))
+        elif len(words) == 4 and words[:2] == ["ip", "access-list"] and words[2] in ("standard", "extended"):
+            raw[words[3]] += [(words[2] == "standard", ln.split()) for ln in body if not ln.startswith("remark")]
+    out: dict[str, list[tuple[bool, Callable[[Packet], bool]]] | None] = {}
+    for name, lines in raw.items():
+        try:
+            kept = [(standard, w) for standard, w in lines if w and w[0] not in ("remark", "description")]
+            out[name] = [_entry(w, standard=standard) for standard, w in kept]
+        except (Unknown, IndexError, ValueError):
+            out[name] = None
+    return out
+
+
+def _verdict(entries: list[tuple[bool, Callable[[Packet], bool]]], p: Packet) -> bool:
+    return next((permit for permit, match in entries if match(p)), False)  # the implicit deny
+
+
+def _applied(me: Ios, ifname: str, way: str) -> str | None:
+    for ln in me.body(ifname):
+        rest = _starts(ln, "ip", "access-group")
+        if rest and len(rest) == 2 and rest[1].lower() == way:
+            return rest[0]
+    return None
+
+
+_HELLO = {"rip": None, "ospf": (89, "224.0.0.5", 0), "eigrp": (88, "224.0.0.10", 0)}
+
+
+def _routing_packet(kind: str, version: int, src: ipaddress.IPv4Address) -> Packet:
+    if kind == "rip":
+        dst = "224.0.0.9" if version == 2 else "255.255.255.255"
+        return Packet(17, src, ipaddress.IPv4Address(dst), dport=520, sport=520)
+    proto, dst, _ = _HELLO[kind] or (0, "0.0.0.0", 0)
+    return Packet(proto, src, ipaddress.IPv4Address(dst))
+
+
+def _ospf_link(me: Ios, proc: Proc, ifname: str, area: str) -> tuple[int, int, str, dict[str, str]]:
+    """(hello, dead, authentication type, keys) for OSPF on one interface."""
+    hello = dead = None
+    auth, keys = "", {}
+    for ln in proc.body:
+        rest = _starts(ln, "area")
+        if rest and len(rest) >= 2 and _area(rest[0]) == area and rest[1].lower() == "authentication":
+            auth = "message-digest" if len(rest) > 2 and rest[2].lower() == "message-digest" else "plain"
+    for ln in me.body(ifname):
+        rest = _starts(ln, "ip", "ospf")
+        if not rest:
+            continue
+        low = [w.lower() for w in rest]
+        if low[0] == "hello-interval" and len(low) == 2 and low[1].isdigit():
+            hello = int(low[1])
+        elif low[0] == "dead-interval" and len(low) == 2 and low[1].isdigit():
+            dead = int(low[1])
+        elif low[0] == "authentication":
+            auth = {1: "plain", 2: low[1] if len(low) == 2 else "?"}.get(len(low), "?")
+            auth = "none" if auth == "null" else auth
+        elif low[0] == "authentication-key" and len(rest) >= 2:
+            keys["plain"] = rest[-1]
+        elif low[0] == "message-digest-key" and len(rest) >= 4 and low[2] == "md5":
+            keys[rest[1]] = rest[-1]
+    hello = hello or 10
+    return hello, dead or 4 * hello, auth or "none", keys
+
+
+def _pair_more(
+    routers: dict[str, Ios],
+    kind: str,
+    subnet: ipaddress.IPv4Network,
+    ends: tuple[tuple[str, str, ipaddress.IPv4Interface], tuple[str, str, ipaddress.IPv4Interface]],
+    cov: list[dict[str, tuple[Proc, str]]],
+) -> list[Found]:
+    """For two routers both running `kind` on a shared subnet: timers, authentication, and
+    an inbound ACL that drops the neighbour's routing packets."""
+    found: list[Found] = []
+    (an, aif, _aip), (bn, bif, _bip) = ends
+    devs = (an, bn)
+    side = f"{an}.{aif} and {bn}.{bif} ({subnet})"
+    if kind == "ospf":
+        (pa, area_a), (pb, area_b) = next(iter(cov[0].values())), next(iter(cov[1].values()))
+        # a network type changes the default timers: then compare only when neither sets one
+        typed = any(_starts(ln, "ip", "ospf", "network") is not None for n, i, _x in ends for ln in routers[n].body(i))
+        la, lb = _ospf_link(routers[an], pa, aif, area_a), _ospf_link(routers[bn], pb, bif, area_b)
+        if la[:2] != lb[:2] and not typed:
+            found.append(
+                (
+                    f"OSPF timers differ on {side}: {an} hello {la[0]} dead {la[1]}, {bn} hello {lb[0]} dead {lb[1]}",
+                    devs,
+                )
+            )
+        if la[2] != lb[2]:
+            found.append((f"OSPF authentication differs on {side}: {an} {la[2]}, {bn} {lb[2]}", devs))
+        elif la[2] == "message-digest" and not any(la[3].get(k) == v for k, v in lb[3].items() if k != "plain"):
+            ka = ", ".join(f"key {k} {v!r}" for k, v in la[3].items() if k != "plain") or "no key"
+            kb = ", ".join(f"key {k} {v!r}" for k, v in lb[3].items() if k != "plain") or "no key"
+            found.append((f"OSPF MD5 keys differ on {side}: {an} has {ka}, {bn} {kb}", devs))
+        elif la[2] == "plain" and la[3].get("plain") != lb[3].get("plain"):
+            found.append(
+                (
+                    f"OSPF authentication keys differ on {side}: {an} {la[3].get('plain')!r}, "
+                    f"{bn} {lb[3].get('plain')!r}",
+                    devs,
+                )
+            )
+    for (n, ifname, _), (o, _oif, oip), theirs in ((ends[0], ends[1], cov[1]), (ends[1], ends[0], cov[0])):
+        acl = _applied(routers[n], ifname, "in")
+        entries = _acls(routers[n].dev).get(acl or "")
+        if acl is None or entries is None:
+            continue
+        proc = next(iter(theirs.values()))[0]
+        version = routers[o].rip_version(proc) if kind == "rip" else 0
+        pkt = _routing_packet(kind, version, oip.ip)
+        if not _verdict(entries, pkt):
+            what = f"udp 520 to {pkt.dst}" if kind == "rip" else f"protocol {pkt.proto} to {pkt.dst}"
+            found.append(
+                (
+                    f"{n}.{ifname} has `ip access-group {acl} in`, and ACL {acl} doesn't permit "
+                    f"{NAMES[kind]} from {o} ({what} from {oip.ip})",
+                    (n, o),
+                )
+            )
+    return found
+
+
+def _icmp_both_ways(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """An ACL that lets hosts' pings through one way but drops the replies."""
+    hosts: list[ipaddress.IPv4Address] = []
+    for d in net.devices:
+        if not d.has_ios:
+            for p in d:
+                if p.address:
+                    with contextlib.suppress(ValueError):
+                        hosts.append(ipaddress.IPv4Interface(p.address).ip)
+    found: list[Found] = []
+    for name, me in ios.items():
+        acls = None
+        for ifname, (iface, _up) in sorted(me.addrs.items()):
+            here = [h for h in hosts if h in iface.network]
+            away = [h for h in hosts if h not in iface.network]
+            for way in ("in", "out"):
+                acl = _applied(me, ifname, way)
+                if acl is None or not here:
+                    continue
+                acls = acls if acls is not None else _acls(me.dev)
+                entries = acls.get(acl)
+                if entries is None:
+                    continue
+                bad = None
+                for h in here:
+                    for o in away:
+                        src, dst = (h, o) if way == "in" else (o, h)
+                        echo = _verdict(entries, Packet(1, src, dst, icmp=8))
+                        reply = _verdict(entries, Packet(1, src, dst, icmp=0))
+                        if echo and not reply:
+                            bad = (src, dst)
+                            break
+                    if bad:
+                        break
+                if bad:
+                    found.append(
+                        (
+                            f"{name}.{ifname} has `ip access-group {acl} {way}`, and ACL {acl} permits ICMP echo "
+                            f"but not echo-reply from {bad[0]} to {bad[1]}: pings one way get no answer the other",
+                            (name,),
+                        )
+                    )
+    return found
+
+
+def _serial(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """Serial links whose two ends use different encapsulations (HDLC when not set)."""
+    found: list[Found] = []
+    for link in net.links:
+        if link.cable != "serial":
+            continue
+        try:
+            a, b = link.ports
+        except FileFormatError:
+            continue
+        if a.device.name not in ios or b.device.name not in ios:
+            continue
+        enc = []
+        for p in (a, b):
+            kind = "hdlc"
+            for ln in ios[p.device.name].body(p.name):
+                rest = _starts(ln, "encapsulation")
+                if rest:
+                    kind = rest[0].lower()
+            enc.append(kind)
+        if enc[0] != enc[1]:
+            found.append(
+                (
+                    f"Serial encapsulation mismatch: {a.device.name}.{a.name} is {enc[0].upper()}, "
+                    f"{b.device.name}.{b.name} is {enc[1].upper()} (HDLC when not set)",
+                    (a.device.name, b.device.name),
+                )
+            )
     return found

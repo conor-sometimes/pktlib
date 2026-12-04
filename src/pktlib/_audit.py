@@ -23,7 +23,8 @@ and VTY lines on a device with an RSA key that don't say `transport input ssh`. 
 marking points, not Packet Tracer behaviour: LAN Cybersecurity Assignment 2 (ATU, marked
 1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked. RIP version 2
 with auto-summary on is listed there too: it only breaks routing with discontiguous networks,
-which the audit doesn't judge, but labs ask for `no auto-summary`.
+which the audit doesn't judge, but labs ask for `no auto-summary`; it's listed only when the
+router has a subnetted network for it to summarise.
 """
 
 from __future__ import annotations
@@ -71,6 +72,11 @@ def _says(lines: Iterable[str], *want: str) -> bool:
     return False
 
 
+def _classful_len(ip: ipaddress.IPv4Address) -> int:
+    first = int(ip) >> 24
+    return 8 if first < 128 else 16 if first < 192 else 24
+
+
 def hardening(net: Network) -> list[Problem]:
     """Security settings a marker checks that the network works without (see the module doc)."""
     problems: list[Problem] = []
@@ -101,12 +107,21 @@ def hardening(net: Network) -> list[Problem]:
                 problems.append(
                     Problem(f"{d.name}.{name} is a trunk without `switchport nonegotiate`, so DTP is on{shut}", d.name)
                 )
+        # auto-summary changes nothing when every network on the router is a whole class A, B
+        # or C network; with one subnetted it summarises, which breaks discontiguous networks
+        # (not judged here), and labs ask for `no auto-summary` with version 2
+        subnetted = [
+            n
+            for n, (addr, _up) in d.interfaces.items()
+            if (i := _iface(addr)) is not None and i.network.prefixlen > _classful_len(i.ip)
+        ]
         for header, body in blocks(d.running_config):
-            # auto-summary only matters with discontiguous networks, which a file can't show
-            # on its own, but labs ask for `no auto-summary` with version 2 and markers look
             v2 = any(ln.split() == ["version", "2"] for ln in body)
-            if header == "router rip" and v2 and not _says(body, "no", "auto-summary"):
-                text = f"{d.name}: `router rip` runs version 2 with auto-summary on (no `no auto-summary`)"
+            if header == "router rip" and v2 and subnetted and not _says(body, "no", "auto-summary"):
+                text = (
+                    f"{d.name}: `router rip` runs version 2 with auto-summary on (no `no auto-summary`), "
+                    f"and {d.name}.{subnetted[0]} is a subnet that it summarises"
+                )
                 problems.append(Problem(text, d.name))
         if d.rsa_key is not None:
             for header, body in blocks(d.running_config):
@@ -138,14 +153,16 @@ def _audit(net: Network) -> list[Problem]:
             gateways.add(lan)
         if d.has_ios:  # every interface in the config, sub-interfaces and SVIs included
             earlier: list[tuple[str, ipaddress.IPv4Network]] = []
-            for name, (addr, _up) in d.interfaces.items():
+            for name, (addr, up) in d.interfaces.items():
                 if addr:
                     try:
                         iface = ipaddress.IPv4Interface(addr)
                     except ValueError:
                         problems.append(Problem(f"{d.name}.{name}: {addr} isn't an IPv4 address and mask", d.name))
                         continue
-                    owners[str(iface.ip)].append((d.name, name))
+                    # a shut port with no cable never uses its address, so it clashes with nothing
+                    if up or name not in d.ports or net.link_at(d, name) is not None:
+                        owners[str(iface.ip)].append((d.name, name))
                     router_ifaces.append((d, name, iface))
                     # Packet Tracer 8.2 drops either silently when it loads the file and the
                     # port ends up with no address (checks 6 and 25, 27 Oct 2026)

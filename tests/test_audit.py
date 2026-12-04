@@ -383,7 +383,20 @@ def test_rip_auto_summary_is_a_hardening_point():
     net = routing_net()
     edit(net.device("R2"), " no auto-summary")
     assert audit(net) == []
-    assert "R2: `router rip` runs version 2 with auto-summary on (no `no auto-summary`)" in audit(net, hardening=True)
+    assert audit(net, hardening=True) == [
+        "R2: `router rip` runs version 2 with auto-summary on (no `no auto-summary`), "
+        "and R2.Serial0/0/0 is a subnet that it summarises"
+    ]
+
+
+def test_rip_auto_summary_with_only_whole_classful_networks_is_quiet(net):
+    """Every network a /24 of a class C: auto-summary summarises each to itself."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "200.1.1.1/24", "200.1.1.2/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 200.1.1.0"])
+    assert audit(net, hardening=True) == []
 
 
 def test_trunk_on_one_end_access_on_the_other():
@@ -558,3 +571,191 @@ def test_routers_sharing_a_lan_through_a_switch():
     assert audit(net) == []
     edit(rs[1], " network 10.0.0.0 0.0.0.255 area 0", " network 10.0.0.0 0.0.0.255 area 1")
     assert found(net, "OSPF area mismatch on R1.GigabitEthernet0/0 and R2.GigabitEthernet0/0 (10.0.0.0/24)")
+
+
+# ---- the harder faults (a second round: DTP, port security, ACLs, OSPF timers and keys, ...)
+
+
+def test_port_mode_reads_two_word_modes(net):
+    sw = net.switch("S")
+    sw.config(["interface fa0/1", " switchport mode dynamic auto", "interface fa0/2", " sw mode dyn desirable"])
+    sw.config(["interface fa0/3", " switchport mode trunk"])
+    assert [sw[p].mode for p in ("fa0/1", "fa0/2", "fa0/3", "fa0/4")] == [
+        "dynamic auto",
+        "dyn desirable",
+        "trunk",
+        None,
+    ]
+
+
+def test_dtp_auto_on_both_ends():
+    net = switching_net()
+    for d, port in (("SW0", "FastEthernet0/1"), ("SW1", "FastEthernet0/1")):
+        edit(net.device(d), " switchport mode trunk", " switchport mode dynamic auto", f"interface {port}")
+    assert found(net, "SW0.FastEthernet0/1 and SW1.FastEthernet0/1 are both `switchport mode dynamic auto`")
+
+
+def test_nonegotiate_trunk_facing_a_dynamic_port():
+    net = switching_net()
+    net.device("SW0").config(["interface fa0/2", " switchport nonegotiate"])
+    assert audit(net) == []  # facing a trunk it's good practice
+    edit(net.device("SW2"), " switchport mode trunk", " switchport mode dynamic desirable", "interface FastEthernet0/1")
+    assert found(net, "SW0.FastEthernet0/2 is a trunk with `switchport nonegotiate` (no DTP), but SW2.FastEthernet0/1")
+
+
+def test_bpdu_guard_towards_a_switch_but_not_a_host():
+    net = switching_net()
+    net.device("SW1").config(["interface fa0/2", " spanning-tree portfast", " spanning-tree bpduguard enable"])
+    assert audit(net) == []
+    net.device("SW1").config(["interface fa0/1", " spanning-tree bpduguard enable"])
+    assert found(net, "SW1.FastEthernet0/1 has `spanning-tree bpduguard enable` but is cabled to SW0.FastEthernet0/1")
+
+
+def test_port_security_for_a_mac_that_isnt_the_host():
+    net = switching_net()
+    sw1, mac = net.device("SW1"), net.device("PC1")["fa0"].mac
+    sw1.config(["interface fa0/2", " switchport port-security", f" switchport port-security mac-address sticky {mac}"])
+    assert audit(net) == []
+    edit(
+        sw1,
+        f" switchport port-security mac-address sticky {mac}",
+        " switchport port-security mac-address 0001.0002.0003",
+    )
+    assert found(net, "SW1.FastEthernet0/2 has port security for 0001.0002.0003 (maximum 1, violation shutdown)")
+    sw1.config(["interface fa0/2", " switchport port-security maximum 2"])  # room left for PC1
+    assert audit(net) == []
+
+
+def test_a_sub_interface_on_a_port_with_no_cable():
+    net = switching_net()
+    r1 = net.device("R1")
+    r1.config(["interface g0/0.30", " encapsulation dot1Q 30", " ip address 192.168.30.1 255.255.255.0"])
+    assert found(
+        net, "R1.GigabitEthernet0/0.30 (VLAN 30, 192.168.30.1/24) is on GigabitEthernet0/0, which has no cable"
+    )
+
+
+def test_vtp_mode_in_the_config_text_against_the_saved_mode():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    sw1.engine.find("VTP/MODE").text = "2"  # transparent, as Packet Tracer saves it
+    assert found(net, "SW1's config says `vtp mode client`, but the VTP mode saved for it")
+
+
+def test_router_port_and_its_hosts_in_different_access_vlans(net):
+    r, sw = net.router("R", "2911"), net.switch("SW")
+    r["g0/0"].connect(sw["fa0/1"])
+    r["g0/0"].address = "10.0.0.1/24"
+    net.pc("PC", ip="10.0.0.10/24", gateway="10.0.0.1")["fa0"].connect(sw["fa0/2"])
+    assert audit(net) == []
+    sw.config(["interface fa0/1", " switchport access vlan 28"])
+    assert found(net, "PC is on SW.FastEthernet0/2 in VLAN 1, but its gateway 10.0.0.1 (R.GigabitEthernet0/0, on")
+
+
+def test_serial_encapsulation_mismatch():
+    net = routing_net()
+    net.device("R4").config(["interface s0/0/0", " encapsulation ppp"])
+    assert found(net, "Serial encapsulation mismatch: R3.Serial0/0/1 is HDLC, R4.Serial0/0/0 is PPP")
+    net.device("R3").config(["interface s0/0/1", " encapsulation ppp"])
+    assert audit(net) == []
+
+
+def test_ospf_timer_mismatch():
+    net = routing_net()
+    net.device("R5").config(["interface fa0/0", " ip ospf hello-interval 5"])
+    assert found(
+        net, "OSPF timers differ on R3.FastEthernet0/0 and R5.FastEthernet0/0 (10.0.35.0/24): R3 hello 10 dead 40"
+    )
+    net.device("R3").config(["interface fa0/0", " ip ospf hello-interval 5"])
+    assert audit(net) == []
+
+
+def test_ospf_authentication_and_keys():
+    net = routing_net()
+    for name, key in (("R3", "ATU2026"), ("R5", "atu2026")):
+        net.device(name).config(
+            ["interface fa0/0", " ip ospf authentication message-digest", f" ip ospf message-digest-key 1 md5 {key}"]
+        )
+    assert found(net, "OSPF MD5 keys differ on R3.FastEthernet0/0 and R5.FastEthernet0/0")
+    edit(net.device("R5"), " ip ospf message-digest-key 1 md5 atu2026", " ip ospf message-digest-key 1 md5 ATU2026")
+    assert audit(net) == []
+    edit(net.device("R5"), " ip ospf authentication message-digest", None)
+    assert found(net, "OSPF authentication differs on R3.FastEthernet0/0 and R5.FastEthernet0/0")
+
+
+def test_redistribute_from_a_process_that_doesnt_exist():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute ospf 1 metric 1", " redistribute ospf 10 metric 1")
+    assert found(net, "R3: `redistribute ospf 10 metric 1` under `router rip`, but R3 has no `router ospf 10`")
+
+
+def test_rip_seed_metric_at_the_hop_limit():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute ospf 1 metric 1", " redistribute ospf 1 metric 15")
+    assert found(net, "starts those routes at 15 hops, and RIP counts 16 as unreachable")
+
+
+def test_static_route_to_a_next_hop_nobody_has():
+    net = routing_net()
+    net.device("R4").config(["ip route 192.168.5.0 255.255.255.128 192.168.4.254"])
+    assert found(
+        net, "R4: `ip route 192.168.5.0 255.255.255.128 192.168.4.254`: no device in the file has the next hop"
+    )
+
+
+def test_static_route_pointing_back():
+    net = routing_net()
+    net.device("R2").config(["ip route 192.168.4.0 255.255.255.0 10.0.12.1"])
+    assert found(net, "sends 192.168.4.0/24 to R1, which can only reach it back through R2 (it's on R4)")
+    net = routing_net()
+    net.device("R2").config(["ip route 192.168.4.0 255.255.255.0 10.0.23.2"])  # the right way
+    assert audit(net) == []
+
+
+def test_an_inbound_acl_that_drops_the_neighbours_routing_updates():
+    net = routing_net()
+    net.device("R3").config(
+        ["access-list 101 permit ip host 10.0.23.1 host 10.0.23.2", "access-list 101 permit icmp any any"]
+        + ["interface s0/0/0", " ip access-group 101 in"]
+    )
+    assert found(net, "R3.Serial0/0/0 has `ip access-group 101 in`, and ACL 101 doesn't permit RIP from R2")
+    net.device("R3").config(["access-list 101 permit udp any any eq rip"])
+    assert audit(net) == []
+
+
+def test_an_acl_that_passes_echo_but_not_echo_reply():
+    net = switching_net()
+    net.device("R1").config(
+        ["ip access-list extended V20", " permit icmp 192.168.20.0 0.0.0.255 any echo"]
+        + ["interface g0/1.20", " ip access-group V20 in"]
+    )
+    assert found(net, "R1.GigabitEthernet0/1.20 has `ip access-group V20 in`, and ACL V20 permits ICMP echo but not")
+    net.device("R1").config(["ip access-list extended V20", " permit icmp 192.168.20.0 0.0.0.255 any echo-reply"])
+    assert audit(net) == []
+
+
+def test_an_acl_policy_is_not_a_contradiction():
+    """Denying one subnet's pings to another both ways may be the brief: nothing to flag."""
+    net = switching_net()
+    net.device("R1").config(
+        ["access-list 120 deny icmp 192.168.10.0 0.0.0.255 192.168.20.0 0.0.0.255"]
+        + ["access-list 120 permit ip any any", "interface g0/1.10", " ip access-group 120 in"]
+    )
+    assert audit(net) == []
+
+
+def test_red_herrings_stay_quiet():
+    """Things a troubleshooting lab plants to look wrong that aren't: labels, a PC port in
+    dynamic desirable, portfast and BPDU guard on a host port, `bandwidth` on a RIP link, an
+    allowed list that still carries what's needed, and a shut, uncabled port reusing an
+    address (it never uses it)."""
+    net = routing_net()
+    net.device("R2").config(["interface s0/0/0", " description DCE end - clock rate set here", " bandwidth 128"])
+    net.device("R1").config(["interface fa0/1", " ip address 192.168.4.1 255.255.255.0", " shutdown"])
+    assert audit(net) == []
+    net = switching_net()
+    sw = net.device("SW1")
+    sw.config(["interface fa0/2", " switchport mode dynamic desirable", " spanning-tree portfast"])
+    sw.config(["interface fa0/2", " spanning-tree bpduguard enable", " description uplink to SW9"])
+    net.device("SW0").config(["interface fa0/1", " switchport trunk allowed vlan 10,99"])
+    assert audit(net) == []

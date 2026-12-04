@@ -131,6 +131,14 @@ def test_vlans_trunks_audit_flags_the_pruned_vlan_and_nothing_else(tmp_path, mon
     assert all("leaves out VLAN 30, which is used on both sides" in p for p in found)
 
 
+def test_port_security_audit_flags_the_rogue_and_nothing_else(tmp_path, monkeypatch):
+    """Fa0/3 expects the registered laptop's MAC and ROGUE is on the cable, on purpose."""
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(example("port_security.py")), run_name="__main__")
+    (found,) = audit(pktlib.load(tmp_path / "port_security.pkt"))
+    assert found.startswith("SW1.FastEthernet0/3 has port security for 0060.2f11.2233") and "ROGUE" in found
+
+
 def test_datacentres_full_mesh(tmp_path, monkeypatch):
     """Five sites, every pair linked by serial; checked in Packet Tracer 8.2 on
     25 Oct: DUBLIN-BR FULL with all four other borders, pings to PARIS-WEB1

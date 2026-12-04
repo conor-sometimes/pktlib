@@ -25,6 +25,8 @@ Check in Packet Tracer:
     SecureConfigured
   - To recover Fa0/3: `shutdown` then `no shutdown` on it (it fails again
     while ROGUE is still there)
+
+`pktlib audit port_security.pkt` reports Fa0/3 on purpose: its secure MAC isn't ROGUE's.
 """
 
 import pktlib

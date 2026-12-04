@@ -168,15 +168,28 @@ It also compares what two devices say about the same thing and reports where the
   an access port; a VTP client's VLAN missing from its server's database, or a transparent
   switch's from its own; VTP domain or password differing across a trunk between servers and
   clients; a dot1Q tag no switch behind the router has; a shut sub-interface hosts use as their
-  gateway; a switch port cabled to a host and shut down.
-- hosts: a host whose network (address and mask) isn't its gateway interface's.
+  gateway, or one on a port with no cable; a switch port cabled to a host and shut down; both
+  ends of a switch link `dynamic auto`, or a `nonegotiate` trunk facing a dynamic port; BPDU
+  guard on a port cabled to a switch; port security whose secure MACs leave no room for the
+  host on the cable; `vtp mode` in the config text differing from the mode saved in the file.
+- hosts: a host whose network (address and mask) isn't its gateway interface's, or whose
+  access VLAN isn't the one its gateway's router port sits in.
 - routing, between routers that share a subnet: RIP, OSPF or EIGRP on that link at one end
   only (a missing `network` line or a wrong wildcard); RIP version, OSPF area or EIGRP AS
-  mismatch; `passive-interface` towards a neighbour. On one router: a LAN with hosts that none
+  mismatch; `passive-interface` towards a neighbour; OSPF hello or dead timers, authentication
+  type or keys that differ; an inbound ACL that doesn't permit the neighbour's routing packets.
+  Serial links with a different encapsulation at each end (HDLC when not set). An ACL on a host
+  LAN that permits ICMP echo but not echo-reply. On one router: a LAN with hosts that none
   of its protocols advertise (no `network` line, no `redistribute connected`, no other router's
   static route to it); redistribution between RIP, OSPF and EIGRP in one direction only; routes
-  redistributed into RIP or EIGRP with no metric and no `default-metric`; a static route whose
-  next hop is in none of the router's subnets.
+  redistributed into RIP or EIGRP with no metric and no `default-metric`, or into RIP at 15
+  hops or more; `redistribute ospf N` with no process N; a static route whose next hop is in
+  none of the router's subnets, or that no device has, or a router that can only reach the
+  network back through this one.
+
+ACLs are read only for those two contradictions. An ACL that denies traffic on purpose (one
+subnet kept from another) is policy the file can't judge, and isn't reported. A shut port with
+no cable doesn't count for duplicate addresses or as a gateway.
 
 Each message says what the file holds ("SW1.Fa0/1 (native 1) ... SW0.Fa0/1 (native 99)"), not
 what Packet Tracer will do about it.
@@ -186,9 +199,10 @@ settings a marker checks that the network runs fine without: a trunk port still 
 `switchport access vlan`, any trunk port (shut down or not) without `switchport nonegotiate`,
 and VTY lines on a device with an RSA key that don't say `transport input ssh`. These came
 from a marked lab, not from Packet Tracer: they cost marks in a file whose pings and SSH
-login all worked. It also lists `router rip` with `version 2` and no `no auto-summary`:
-auto-summary only breaks routing when a major network is split by another one, which the
-audit doesn't try to judge, but labs ask for it to be off.
+login all worked. It also lists `router rip` with `version 2` and no `no auto-summary` on a
+router with a subnetted network: auto-summary only breaks routing when a major network is
+split by another one, which the audit doesn't try to judge, but labs ask for it to be off.
+With every network a whole class A, B or C network it changes nothing, and isn't listed.
 
 Also: `net.duplicate_macs()`, `net.duplicate_link_locals()`,
 `pktlib.refused(lines, model=None)` (config Packet Tracer drops; give the model,

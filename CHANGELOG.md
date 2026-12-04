@@ -15,14 +15,28 @@
   neighbour, a LAN with hosts nothing advertises, one-way redistribution, redistribution into
   RIP or EIGRP with no metric, a static route's next hop off every connected subnet. A planted
   fault test on two lab networks went from 5 of 28 faults noticed to 25.
-- `audit(net, hardening=True)` also lists RIP version 2 with auto-summary left on.
+- Second round, from six harder troubleshooting files (28 of 30 faults now noticed, none of
+  their 12 red herrings): DTP that can't make a trunk (auto on both ends, `nonegotiate` facing
+  a dynamic port), BPDU guard facing a switch, port security for a MAC that isn't the host's,
+  a sub-interface on an uncabled port, `vtp mode` text against the saved mode, a host's VLAN
+  against its gateway port's access VLAN, serial encapsulation mismatch, OSPF timer and
+  authentication mismatch, an inbound ACL that drops a neighbour's RIP, OSPF or EIGRP, an ACL
+  passing echo but not echo-reply, `redistribute` from a missing process, RIP seed metric 15
+  or more, a static next hop no device has, and a static route pointing back.
+- `audit(net, hardening=True)` also lists RIP version 2 with auto-summary left on, on a router
+  with a subnetted network.
 
 ### Changed
 
+- `Port.mode` returns two-word modes (`"dynamic auto"`, `"dynamic desirable"`) instead of None.
+- A shut router port with no cable no longer counts in "is on more than one port": it never
+  uses its address.
 - A switch port cabled to a host and shut down is now "cabled but shut down", as router ports
   were. Switch-to-switch ports are still left alone (a shut one can break a loop on purpose).
 - `examples/labs/fault_lab.py` and `examples/recipes/grade_folder.py` mark the wrong-VLAN
-  fault `audit_says=`, since the audit now sees it.
+  fault `audit_says=`, since the audit now sees it. `vlans_trunks.py` and `port_security.py`
+  each break one thing on purpose, and the audit now reports it (tests pin that it's the only
+  finding).
 
 ## 0.3.0 (1 Dec 2026)
 

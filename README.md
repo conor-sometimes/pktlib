@@ -58,8 +58,9 @@ The latest unreleased version: `pip install git+https://github.com/conor-sometim
   a new one from two networks that Packet Tracer grades with Check Results.
 - **Check** a file before handing it in: `pktlib audit lab.pkt` finds duplicate addresses,
   wrong gateways, shut ports, missing clock rates, config Packet Tracer drops, and config two
-  devices disagree on: trunk against access, native VLAN, allowed VLANs, VTP domain, a
-  network statement at one end of a link, RIP version, OSPF area, one-way redistribution.
+  devices disagree on: trunk against access, DTP, native VLAN, allowed VLANs, VTP, port
+  security, a network statement at one end of a link, RIP version, OSPF area, timers and keys,
+  serial encapsulation, ACLs that drop routing updates, redistribution, static next hops.
 - **Teach** with it: troubleshooting labs with planted faults, an answer key and grading
   (`pktlib.lab`); ping checks students click in Packet Tracer.
 - **Round-trip**: `pktlib dump lab.pkt` turns any file into a script that rebuilds it.

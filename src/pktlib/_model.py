@@ -426,8 +426,13 @@ class Port:
 
     @property
     def mode(self) -> str | None:
-        """`switchport mode`: 'access', 'trunk', ... or None if not set."""
-        return self._switchport("switchport", "mode")
+        """`switchport mode`: 'access', 'trunk', 'dynamic auto', 'dynamic desirable', ... as
+        written, or None if not set."""
+        for line in self.device.interface_config(self.name).values():
+            words = line.split()
+            if len(words) in (3, 4) and _abbrev(words[0].lower(), "switchport") and _abbrev(words[1].lower(), "mode"):
+                return " ".join(words[2:])
+        return None
 
     @property
     def access_vlan(self) -> int | None:
