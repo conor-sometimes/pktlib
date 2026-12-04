@@ -187,6 +187,26 @@ It also compares what two devices say about the same thing and reports where the
   none of the router's subnets, or that no device has, or a router that can only reach the
   network back through this one.
 
+It then builds a model of the network from the config: layer 2 segments (trunks, DTP,
+allowed lists, VLAN databases, VTP), what DHCP hands each client (pools, exclusions,
+`ip helper-address`), and each router's routing table (connected, static with next hop or
+exit interface, RIP, OSPF with areas, ABRs and stub areas, EIGRP, redistribution with its
+metric and `subnets` rules, `default-information originate`). It traces a ping between every
+pair of hosts both ways and reports where one stops, once per cause: a router with no route
+(and, when another router has the route by a static route it doesn't share, which one), a
+static route to a segment with no router to take it, a next hop nobody has, a loop. A stop
+that a plain check already explains isn't reported again. Where the file uses something the
+model doesn't follow (BGP, NAT, tunnels, virtual links, an EtherSwitch module, a home router)
+it says nothing about the paths through it. DHCP: a pool whose network no interface is in, a
+`default-router` outside the pool or that no device has, exclusions that leave nothing to
+lease, clients on a segment with no pool or relay, a relay to a router with no pool, a static
+host inside a pool. EtherChannel: LACP against PAgP, `on` against negotiation, passive/passive,
+auto/auto, a member left out on one side, a member that differs from its Port-channel. Layer 3
+switches: no `ip routing` while hosts use its SVIs as gateways, `ip address` on a switchport,
+a routed port facing a trunk. Switches: an `ip default-gateway` outside the management subnet
+or that no device has, a switch between two users of a VLAN that doesn't have it. OSPF: a
+stub flag on one side of a link, area 0 in pieces. EIGRP: K-values that differ.
+
 ACLs are read only for those two contradictions. An ACL that denies traffic on purpose (one
 subnet kept from another) is policy the file can't judge, and isn't reported. A shut port with
 no cable doesn't count for duplicate addresses or as a gateway.

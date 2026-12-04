@@ -112,8 +112,19 @@ def _audit_files(paths: list[str], *, hardening: bool = False) -> int:
     bad = 0
     for path in paths:
         try:
-            opened = _open(path)
-            found = audit(opened.answer if isinstance(opened, Activity) else opened, hardening=hardening)
+            try:
+                opened = _open(path)
+            except PktError as e:  # an older or odd file: read what can be read, and say so
+                opened = _open(path, strict=False)
+                print(f"pktlib: {path}: read leniently ({e})", file=sys.stderr)
+            net = opened.answer if isinstance(opened, Activity) else opened
+            if not net.edition:
+                print(
+                    f"pktlib: {path}: saved by Packet Tracer {net.version}, which pktlib wasn't tested on; "
+                    "the audit reads it the same way",
+                    file=sys.stderr,
+                )
+            found = audit(net, hardening=hardening)
         except PktError as e:
             print(f"pktlib: {path}: {e}", file=sys.stderr)
             bad += 1

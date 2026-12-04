@@ -23,11 +23,25 @@
   authentication mismatch, an inbound ACL that drops a neighbour's RIP, OSPF or EIGRP, an ACL
   passing echo but not echo-reply, `redistribute` from a missing process, RIP seed metric 15
   or more, a static next hop no device has, and a static route pointing back.
+- Third round: a model of the control plane (`_netsim`). Layer 2 segments, DHCP leases,
+  routing tables (connected, static, RIP, OSPF areas, EIGRP, redistribution) and a ping trace
+  between every pair of hosts, reported once per cause and only when no plain check explains
+  it. Plus DHCP pool checks, EtherChannel checks, a router tag on the switches' native VLAN, a
+  transit switch missing a VLAN, layer 3 switch checks, switch management default gateways,
+  OSPF stub flag and backbone in pieces, EIGRP K-values. A troubleshooting set built on two
+  new networks: 19 of 19 faults noticed in the three files the checks could be compared with.
+- Files from Packet Tracer 5.3 name a PC's port "FastEthernet" in the cable record: it now
+  resolves to the device's only FastEthernet port. `audit()` reports a cable it can't follow
+  instead of stopping. `pktlib audit` reads a file leniently if a strict read fails, and says
+  when the file comes from a release pktlib wasn't tested on.
 - `audit(net, hardening=True)` also lists RIP version 2 with auto-summary left on, on a router
   with a subnetted network.
 
 ### Changed
 
+- `examples/recipes/bulk_pcs.py` gives every switch every VLAN: SW1 had no VLAN 30, so the
+  staff PCs on SW2 couldn't reach their gateway. `redistribution.py`'s unadvertised LAB LAN
+  is now reported (on purpose; a test pins it).
 - `Port.mode` returns two-word modes (`"dynamic auto"`, `"dynamic desirable"`) instead of None.
 - A shut router port with no cable no longer counts in "is on more than one port": it never
   uses its address.

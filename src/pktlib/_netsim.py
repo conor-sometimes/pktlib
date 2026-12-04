@@ -18,7 +18,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from ._errors import FileFormatError
+from ._errors import PktError
 from ._model import Network, Port
 from ._netlogic import (
     IGPS,
@@ -185,7 +185,7 @@ def _layer2(m: Model, *, hopeful: bool = False) -> None:
     for link in net.links:
         try:
             a, b = link.ports
-        except FileFormatError:
+        except PktError:
             continue
         if _down(m, a) or _down(m, b):
             continue

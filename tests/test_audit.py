@@ -1046,3 +1046,50 @@ def test_an_address_on_a_switchport_and_a_routed_port_facing_a_trunk(net):
         net,
         "MLS.FastEthernet0/1 is a routed port (`no switchport`), but SW.FastEthernet0/1 at the other end is a trunk",
     )
+
+
+# ---- files from older Packet Tracers
+
+
+def _old_style(net, old, new):
+    """The network's XML with one cable end's port renamed, as an older release wrote it."""
+    xml = pktlib.decode(net.to_bytes()).decode()
+    assert f"<PORT>{old}</PORT>" in xml
+    return pktlib.Network.from_xml(xml.replace(f"<PORT>{old}</PORT>", f"<PORT>{new}</PORT>", 1), strict=False)
+
+
+def test_a_pc_port_named_without_its_number():
+    """Packet Tracer 5.3.3 writes a PC's one port as "FastEthernet" in the cable record (a lab
+    saved there, 4 Dec 2026: pktlib stopped with "has no port 'FastEthernet'")."""
+    net = pktlib.new(seed=13)
+    sw = net.switch("SW")
+    net.pc("PC", ip="10.0.0.1/24")["fa0"].connect(sw["fa0/1"])
+    old = _old_style(net, "FastEthernet0", "FastEthernet")
+    pc = old.device("PC")
+    assert pc.port("FastEthernet").name == "FastEthernet0"
+    assert pc["fa0"].peer is not None and pc["fa0"].peer.name == "FastEthernet0/1"
+    assert old.link_at("PC", "FastEthernet0") is not None
+    assert audit(old) == []
+
+
+def test_a_cable_to_a_port_nobody_has_is_a_finding_not_a_crash():
+    net = pktlib.new(seed=13)
+    sw = net.switch("SW")
+    net.pc("PC", ip="10.0.0.1/24")["fa0"].connect(sw["fa0/1"])
+    old = _old_style(net, "FastEthernet0", "Ethernet9")
+    (p,) = audit(old)
+    assert p.startswith("A cable can't be followed: PC has no port") and p.devices == ("PC", "SW")
+
+
+def test_cli_audit_says_when_the_edition_is_untested(tmp_path):
+    net = pktlib.new(seed=13)
+    net.switch("SW")
+    xml = pktlib.decode(net.to_bytes()).decode()
+    version = pktlib.Network.from_xml(xml).version
+    f = tmp_path / "old.pkt"
+    f.write_bytes(
+        pktlib.encode(xml.replace(f"<VERSION>{version}</VERSION>", "<VERSION>6.2.0.0052</VERSION>", 1).encode())
+    )
+    run = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(f)], capture_output=True, text=True)
+    assert run.returncode == 0 and "nothing found" in run.stdout
+    assert "saved by Packet Tracer 6.2.0.0052, which pktlib wasn't tested on" in run.stderr

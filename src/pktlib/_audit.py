@@ -33,8 +33,9 @@ import ipaddress
 from collections import defaultdict
 from collections.abc import Iterable
 
+from ._errors import PktError
 from ._iosconfig import blocks, refused
-from ._model import Device, Network
+from ._model import Device, Link, Network
 from ._netlogic import SWITCHES
 from ._netlogic import check as _network_logic
 
@@ -70,6 +71,13 @@ def _says(lines: Iterable[str], *want: str) -> bool:
         ):
             return True
     return False
+
+
+def _ends(link: Link) -> list[tuple[str, str]]:
+    try:
+        return [(d, p) for d, p in link.ends if d != "?"]
+    except PktError:
+        return []
 
 
 def _classful_len(ip: ipaddress.IPv4Address) -> int:
@@ -267,7 +275,11 @@ def _audit(net: Network) -> list[Problem]:
                 problems.append(Problem(f"{d.name}'s gateway {d.gateway} is outside {host.network}", d.name))
 
     for link in net.links:
-        pa, pb = link.ports
+        try:
+            pa, pb = link.ports
+        except PktError as e:  # a cable naming a port or device the file doesn't have
+            problems.append(Problem(f"A cable can't be followed: {e}", *(d for d, _p in _ends(link))))
+            continue
         (a, ap), (b, bp) = link.ends
         for p, other in ((pa, pb), (pb, pa)):
             # switch ports only where they face a host: a shut switch-to-switch link can be

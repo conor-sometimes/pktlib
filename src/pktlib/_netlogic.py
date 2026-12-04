@@ -35,7 +35,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from ._errors import FileFormatError, PktError
+from ._errors import PktError
 from ._iosconfig import blocks
 from ._model import Device, Network, Port
 from ._ports import canonical_port
@@ -294,7 +294,7 @@ def check(net: Network, earlier: Iterable[Found] = ()) -> list[Found]:
     for link in net.links:
         try:
             a, b = link.ports
-        except FileFormatError:  # a cable to a device the file doesn't have
+        except PktError:  # a cable to a device the file doesn't have
             continue
         links[(a.device.name, a.name)] = b
         links[(b.device.name, b.name)] = a
@@ -327,7 +327,7 @@ def _switch_links(net: Network, ios: dict[str, Ios]) -> list[tuple[Port, Port]]:
     for link in net.links:
         try:
             a, b = link.ports
-        except FileFormatError:
+        except PktError:
             continue
         if all(_is_switch(ios, p.device) and not ios[p.device.name].routed(p.name) for p in (a, b)):
             out.append((a, b))
@@ -340,7 +340,7 @@ def _stick_links(net: Network, ios: dict[str, Ios]) -> list[tuple[Port, Port]]:
     for link in net.links:
         try:
             a, b = link.ports
-        except FileFormatError:
+        except PktError:
             continue
         for r, s in ((a, b), (b, a)):
             if (
@@ -1364,7 +1364,7 @@ def _serial(net: Network, ios: dict[str, Ios]) -> list[Found]:
             continue
         try:
             a, b = link.ports
-        except FileFormatError:
+        except PktError:
             continue
         if a.device.name not in ios or b.device.name not in ios:
             continue
