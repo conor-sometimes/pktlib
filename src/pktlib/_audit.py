@@ -33,6 +33,9 @@ import ipaddress
 from collections import defaultdict
 from collections.abc import Iterable
 
+from ._codes import Code, classify
+from ._diag import Evidence, annotate, fill, fold
+from ._diag import where as _where
 from ._errors import PktError
 from ._iosconfig import blocks, refused
 from ._model import Device, Link, Network
@@ -43,15 +46,86 @@ GIGABIT_ONLY = {"PT-REPEATER-NM-1CGE": "PT-REPEATER-NM-1CFE"}  # card -> the Fas
 
 
 class Problem(str):
-    """One thing the audit found: the sentence it prints, plus `devices`,
-    the names of the devices involved (for a grader to point at)."""
+    """One thing the audit found: the sentence it prints, plus `devices`, the names of the
+    devices involved (for a grader to point at), and what a compiler-style report needs:
+    `code` ("PT0303"), `severity` ("error", "warning" or "note"), `heading`, `where` (a device
+    and port, or a link "A Fa0/1 ⇄ B Fa0/1"), `evidence` (the config lines it rests on, with
+    carets), `notes` (why it matters) and `help` (what to type, naming the device).
+    `pktlib explain CODE` says more about each code."""
 
     devices: tuple[str, ...]
+    evidence: list[Evidence]
+    _notes: list[str] | None
 
     def __new__(cls, text: str, *devices: str) -> Problem:
         p = super().__new__(cls, text)
         p.devices = tuple(dict.fromkeys(devices))
+        p.evidence = []
+        p._notes = None
         return p
+
+    @property
+    def code_entry(self) -> Code:
+        if "_code" not in self.__dict__:
+            self.__dict__["_code"], self.__dict__["_groups"] = classify(str(self))
+        return self.__dict__["_code"]  # type: ignore[no-any-return]
+
+    @property
+    def groups(self) -> dict[str, str]:
+        self.code_entry  # noqa: B018  fills the cache
+        return self.__dict__["_groups"]  # type: ignore[no-any-return]
+
+    @property
+    def code(self) -> str:
+        return self.code_entry.code
+
+    @property
+    def severity(self) -> str:
+        return self.code_entry.severity
+
+    @property
+    def heading(self) -> str:
+        """The code's short title, as `error[PT0303]: <heading>` prints it."""
+        return self.code_entry.title
+
+    @property
+    def where(self) -> str:
+        return _where(self.code_entry, self.groups, str(self), self.devices)
+
+    @property
+    def notes(self) -> list[str]:
+        if self._notes is None:
+            self._notes = [fill(n, self.groups) for n in self.code_entry.notes]
+        return self._notes
+
+    @notes.setter
+    def notes(self, value: list[str]) -> None:
+        self._notes = list(value)
+
+    @property
+    def help(self) -> list[str]:
+        """What to type, naming the device; a line whose details the sentence doesn't give
+        is left out when another line can stand in."""
+        lines = [fill(h, self.groups) for h in self.code_entry.help]
+        known = [ln for ln in lines if not any(f"<{k}>" in ln for k in ("src", "proc", "want"))]
+        return known or lines[:1]
+
+    def as_dict(self) -> dict[str, object]:
+        """Every field, for `pktlib audit --format json`."""
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "title": self.heading,
+            "message": str(self),
+            "where": self.where,
+            "devices": list(self.devices),
+            "evidence": [
+                {"device": e.device, "line": e.line, "span": list(e.span) if e.span else None, "label": e.label}
+                for e in self.evidence
+            ],
+            "notes": self.notes,
+            "help": self.help,
+        }
 
 
 def _iface(addr: str | None) -> ipaddress.IPv4Interface | None:
@@ -147,7 +221,11 @@ def audit(net: Network, *, hardening: bool = False) -> list[Problem]:
     """Everything wrong that can be seen in the file, one Problem each; with
     `hardening=True`, also the security settings in `hardening()`."""
     problems = _audit(net)
-    return problems + _hardening(net) if hardening else problems
+    if hardening:
+        problems += _hardening(net)
+    problems = fold(problems)
+    annotate(net, problems)
+    return problems
 
 
 def _audit(net: Network) -> list[Problem]:

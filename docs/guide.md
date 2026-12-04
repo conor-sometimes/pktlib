@@ -150,6 +150,40 @@ for problem in pktlib.audit(net):
     print(problem, problem.devices)
 ```
 
+From a shell, `pktlib audit lab.pkt` prints each finding the way rustc prints an error:
+its code, the config lines it rests on with carets under the bad token, why it matters and
+what to type.
+
+```text
+error[PT0303]: native VLAN mismatch on a trunk
+   --> SW0 Fa0/1 ⇄ SW1 Fa0/1
+    |
+SW0 | interface FastEthernet0/1
+    |  switchport trunk native vlan 99
+    |                               ^^ native VLAN
+SW1 | interface FastEthernet0/1
+    |  (no switchport trunk native vlan)
+    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not set
+    = note: Native VLAN mismatch on the trunk SW0.FastEthernet0/1 (native 99) to SW1.FastEthernet0/1
+            (native 1)
+    = note: untagged frames land in different VLANs at each end
+    = help: on SW1: interface FastEthernet0/1 / switchport trunk native vlan 99 (or match SW0 to 1)
+
+error: 1 error, 0 warnings in lab.pkt
+```
+
+Errors come first, then warnings, then notes (`--hardening`). `--format plain` prints one
+line per finding, `--format json` one JSON object per line with every field. Colour is on
+for a terminal unless `NO_COLOR` is set; `--color always|never` overrides it. `pktlib explain
+PT0303` says more about a code, and [audit-codes.md](audit-codes.md) lists them all. Exit
+codes are as before: 1 if anything was found.
+
+A `Problem` is still its sentence (a `str`), with `code`, `severity` ("error", "warning" or
+"note"), `heading`, `where`, `evidence` (device, line, caret span, label), `notes` and `help`.
+When one fault leaves a host without a working gateway (its router port has no address, is
+shut, or is in another VLAN), the host's own gateway finding goes in as a note on that fault
+instead of a line of its own.
+
 `pktlib.audit(net)` returns a list of `Problem`s: each is the sentence it prints, plus
 `.devices`. It covers duplicate MAC, IPv4 and IPv6 link-local addresses; PC gateways nobody
 owns or outside the subnet; cabled router ports left shut; the two ends of a link in
