@@ -119,8 +119,8 @@
   "sample.pkt": "c5ed022b545e9db5fe9ff96487bf89f91c9b498d7d7d3b74f41bcf07e9e33b53"
  },
  "examples/recipes/swap_model.py": {
-  "sample.pkt": "b75333b43a3d7fcd2cc15d48cc60330cc9a36ed49b6a8af3061f58e3c97c10fd",
-  "swapped.pkt": "485b2f1026bbce27452bdfa01283d90d15dd3d611025a73df4943dbeb96774f4"
+  "sample.pkt": "78a4d05e25295c34ad56f67231e2bfbc67652a5d2a8070c2ed1afe1c1ec72944",
+  "swapped.pkt": "d0a217bfa48a0f0d7bcc61ff7325aecf8c3e99bd7a2c045b22ba512f52431448"
  },
  "examples/recipes/tidy_grid.py": {
   "sample.pkt": "7bbac03da09a19625eeb3cac568f1abae9f41df72b3389853ecd72a53e009911",

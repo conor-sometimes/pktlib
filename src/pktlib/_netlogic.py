@@ -299,10 +299,18 @@ def check(net: Network, earlier: Iterable[Found] = ()) -> list[Found]:
         links[(a.device.name, a.name)] = b
         links[(b.device.name, b.name)] = a
     found: list[Found] = []
+    found += _physical(net, ios)  # first: everything behind a powered-off device follows from it
     found += _switching(net, ios, links)
     found += _hosts(net, ios, links)
     found += _ports_more(net, ios, links)
     found += _cables(net)
+    found += _statements(ios)
+    found += _protocol_facts(net, ios)
+    found += _defaults(net, ios)
+    found += _subnets_keyword(ios)
+    if net.edition:  # how older releases store the startup-config hasn't been checked
+        found += _saved(ios)
+    found += _odds(net, ios, links)
     found += _channels(net, ios)
     found += _third(net, ios, links)
     found += _routing(net, ios)
@@ -1581,6 +1589,395 @@ def _cables(net: Network) -> list[Found]:
                     f"{a.device.name}.{a.name} to {b.device.name}.{b.name} is a {_NAMES[link.cable]} cable; "
                     f"Packet Tracer brings this link up only with a {_NAMES[want]}",
                     (a.device.name, b.device.name),
+                )
+            )
+    return found
+
+
+# ---------------------------------------------------------------- fifth round
+
+
+def _physical(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """Powered-off devices that others depend on, and config or cables for ports a module
+    that isn't fitted would have."""
+    found: list[Found] = []
+    for d in net.devices:
+        if (d.engine.findtext("POWER") or "true").lower() != "false":
+            continue
+        cabled = sorted(
+            {e.device for link in net.links for e in link.ends if d.name in {x.device for x in link.ends}} - {d.name}
+        )
+        users = sorted(
+            h.name
+            for h in net.devices
+            if not h.has_ios
+            and h.gateway
+            and d.has_ios
+            and any(i.ip == _ip(h.gateway) for i, _u in ios[d.name].addrs.values())
+        )
+        if cabled or users:
+            who = ", ".join(users) if users else ", ".join(cabled)
+            why = "is the gateway of" if users else "is cabled to"
+            found.append((f"{d.name} is powered off, and it {why} {who}: nothing passes through it", (d.name,)))
+    for name, me in ios.items():
+        d = me.dev
+        for port, body in me.bodies.items():
+            phys = port.split(".")[0]
+            if phys.startswith(("Vlan", "Loopback", "Port-channel", "Tunnel", "Null", "Virtual", "Dialer")):
+                continue
+            if phys in d.ports:
+                continue
+            if not any(ln.startswith(("ip address", "encapsulation", "clock rate")) for ln in body):
+                continue
+            found.append(
+                (
+                    f"{name} has no {phys} (no module fitted for it), but its config has `interface {port}` "
+                    "with settings that go nowhere",
+                    (name,),
+                )
+            )
+    return found
+
+
+def _statements(ios: dict[str, Ios]) -> list[Found]:
+    """A `network` statement that matches none of its router's interfaces."""
+    found: list[Found] = []
+    for name, me in ios.items():
+        ifaces = [i for i, _u in me.addrs.values()]
+        for body in me.bodies.values():  # secondary addresses count too
+            for b in body:
+                w = b.split()
+                if w[:2] == ["ip", "address"] and w[-1:] == ["secondary"] and len(w) == 5:
+                    with contextlib.suppress(ValueError):
+                        ifaces.append(ipaddress.IPv4Interface(f"{w[2]}/{w[3]}"))
+        for proc in me.procs:
+            if proc.kind not in IGPS:
+                continue
+            for ln in proc.body:
+                rest = _starts(ln, "network")
+                if not rest:
+                    continue
+                probe = Proc(proc.kind, proc.ident, proc.header, [ln])
+                if any(me.covers(probe, "", i) is not None for i in ifaces):
+                    continue
+                found.append(
+                    (
+                        f"{name}: `{ln.strip()}` under {proc.label} matches none of {name}'s interfaces",
+                        (name,),
+                    )
+                )
+    return found
+
+
+def _protocol_facts(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """Across a cable between two routers, whatever its addressing: EIGRP AS numbers that
+    differ, and a link each end runs a different protocol on, with none in common."""
+    found: list[Found] = []
+    told: set[frozenset[str]] = set()
+    for link in net.links:
+        try:
+            a, b = link.ports
+        except PktError:
+            continue
+        ia, ib = ios.get(a.device.name), ios.get(b.device.name)
+        if ia is None or ib is None or a.device.kind != "Router" or b.device.kind != "Router":
+            continue
+        key = frozenset((a.device.name, b.device.name))
+        ea, eb = {p.ident for p in ia.runs("eigrp")}, {p.ident for p in ib.runs("eigrp")}
+        if ea and eb and not ea & eb and key not in told:
+            told.add(key)
+            state = "" if a.name in ia.addrs and b.name in ib.addrs else " once the link is addressed"
+            found.append(
+                (
+                    f"EIGRP AS differs across the cable {a.device.name}.{a.name} to {b.device.name}.{b.name}: "
+                    f"{a.device.name} runs AS {', '.join(sorted(ea))}, {b.device.name} AS {', '.join(sorted(eb))}, "
+                    f"so they won't become neighbours{state}",
+                    (a.device.name, b.device.name),
+                )
+            )
+
+        def on_link(me: Ios, port: Port) -> set[str]:
+            if port.name not in me.addrs:
+                return set()
+            i = me.addrs[port.name][0]
+            return {p.kind for p in me.procs if p.kind in IGPS and me.covers(p, port.name, i) is not None}
+
+        ka, kb = on_link(ia, a), on_link(ib, b)
+        runs_a = {p.kind for p in ia.procs if p.kind in IGPS}
+        runs_b = {p.kind for p in ib.procs if p.kind in IGPS}
+        if ka and runs_b and not (ka & runs_b) and not (kb & runs_a):
+            found.append(
+                (
+                    f"{a.device.name}.{a.name} runs {', '.join(NAMES[k] for k in sorted(ka))} towards "
+                    f"{b.device.name}, which runs only {', '.join(NAMES[k] for k in sorted(runs_b))}: "
+                    "they share no routing protocol on this cable",
+                    (a.device.name, b.device.name),
+                )
+            )
+    return found
+
+
+def _defaults(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """`default-information originate` with no default to send, and a default route that
+    stays on its router while the rest of its OSPF network has none."""
+    del net
+    found: list[Found] = []
+    has_default = {n for n, me in ios.items() if any(prefix.prefixlen == 0 for prefix, _ln in me.statics)}
+    for name, me in ios.items():
+        for proc in me.runs("ospf"):
+            line = next((ln for ln in proc.body if _starts(ln, "default-information", "originate") is not None), None)
+            if line is not None and "always" not in line.split() and name not in has_default:
+                found.append(
+                    (
+                        f"{name}: `{line.strip()}` under {proc.label}, but {name} has no default route to send "
+                        "(and no `always`)",
+                        (name,),
+                    )
+                )
+    ospf = [n for n, me in ios.items() if me.runs("ospf")]
+    originators = [
+        n
+        for n in ospf
+        if any(
+            _starts(ln, "default-information", "originate") is not None for p in ios[n].runs("ospf") for ln in p.body
+        )
+    ]
+    for name in sorted(has_default & set(ospf)):
+        if originators or len(ospf) < 2:
+            continue
+        line = next(ln for prefix, ln in ios[name].statics if prefix.prefixlen == 0)
+        if any(o != name and any(prefix.prefixlen == 0 for prefix, _l in ios[o].statics) for o in ospf):
+            continue  # the others have defaults of their own
+        found.append(
+            (
+                f"{name} has `{line}` but doesn't originate it into OSPF (no `default-information originate`), "
+                "and no other OSPF router has a default",
+                (name,),
+            )
+        )
+    return found
+
+
+def _subnets_keyword(ios: dict[str, Ios]) -> list[Found]:
+    """`redistribute rip|eigrp|static|connected` into OSPF without `subnets` when the routes
+    it would bring in are subnets (only classful networks go in without it)."""
+    found: list[Found] = []
+    for name, me in ios.items():
+        for proc in me.runs("ospf"):
+            for ln in proc.body:
+                w = ln.split()
+                if w[:1] != ["redistribute"] or len(w) < 2 or "subnets" in w:
+                    continue
+                src = w[1]
+                nets: list[ipaddress.IPv4Network] = []
+                if src in IGPS:
+                    for p in me.runs(src):
+                        nets += [i.network for i, _u in me.addrs.values() if me.covers(p, "", i) is not None]
+                elif src == "connected":
+                    nets = [i.network for i, _u in me.addrs.values()]
+                elif src == "static":
+                    nets = [prefix for prefix, _l in me.statics if prefix.prefixlen]
+                sub = [n for n in nets if n != _classful(n.network_address)]
+                if sub:
+                    found.append(
+                        (
+                            f"{name}: `{ln.strip()}` under {proc.label} has no `subnets`, so subnets such as "
+                            f"{sub[0]} stay out of OSPF",
+                            (name,),
+                        )
+                    )
+    return found
+
+
+def startup_config(d: Device) -> list[str] | None:
+    """The config a device boots with: a switch's flash:config.text when it has one (Packet
+    Tracer boots from it), else the saved startup-config; None when nothing is saved."""
+    for f in d.engine.iter("FILE"):
+        cfg = f.find("FILE_CONTENT/CONFIG")
+        if f.findtext("NAME") == "config.text" and cfg is not None:
+            return [ln.text or "" for ln in cfg.findall("LINE")]
+    el = d.engine.find("STARTUPCONFIG")
+    if el is None:
+        return None
+    lines = [ln.text or "" for ln in el.findall("LINE")]
+    return lines if any(ln.strip() not in ("", "!", "end") for ln in lines) else None
+
+
+# lines the two configs differ on without meaning anything: IOS's own defaults, which one copy
+# spells out and the other leaves out, and the licence line with the device's serial number
+_SAME = {"no shutdown", "duplex auto", "speed auto", "no ip address", "clock rate 2000000"}
+
+
+def _meaningful(lines: list[str]) -> list[str]:
+    out = []
+    for header, body in blocks([ln.rstrip() for ln in lines]):
+        if header == "end" or header.startswith(("version", "Building", "license udi", "Current configuration")):
+            continue
+        kept = [b for b in body if b not in _SAME]
+        if header.startswith("interface ") and not kept:
+            continue
+        out += [header] + [" " + b for b in kept]
+    return out
+
+
+def _saved(ios: dict[str, Ios]) -> list[Found]:
+    """What a reload would bring back: nothing saved, a startup-config that differs, a config
+    register that skips it, a boot image that isn't in flash."""
+    found: list[Found] = []
+    for name, me in ios.items():
+        d = me.dev
+        if d.kind not in ("Router", "Switch", "MultiLayerSwitch"):
+            continue
+        running = _meaningful(d.running_config)
+        named = any(ln.startswith("hostname ") and ln.split()[1:2] not in (["Router"], ["Switch"]) for ln in running)
+        configured = bool(me.addrs) or bool(me.procs) or named
+        start = startup_config(d)
+        if start is None:
+            if configured:
+                found.append(
+                    (
+                        f"{name} has nothing saved: a reload loses its whole config (`copy running-config "
+                        "startup-config`)",
+                        (name,),
+                    )
+                )
+        else:
+            diff = _config_diff(running, _meaningful(start))
+            if diff:
+                shown = "; ".join(diff[:6]) + (f"; and {len(diff) - 6} more" if len(diff) > 6 else "")
+                found.append(
+                    (
+                        f"{name}'s startup-config differs from its running-config ({shown}): a reload goes back "
+                        "to the saved one (`copy running-config startup-config`)",
+                        (name,),
+                    )
+                )
+        for tag in ("CONFIG_REGISTER", "NEXT_CONFIG_REGISTER"):
+            value = (d.engine.findtext(tag) or "").strip()
+            if value.isdigit() and int(value) != 0x2102 and d.kind == "Router":
+                found.append(
+                    (
+                        f"{name}'s config register is {int(value):#06x}, not 0x2102"
+                        + (": 0x2142 ignores the startup-config at boot" if int(value) & 0x40 else "")
+                        + " (`config-register 0x2102`)",
+                        (name,),
+                    )
+                )
+                break
+        files = {(f.findtext("NAME") or "") for f in d.engine.iter("FILE")}
+        for ln in running:
+            w = ln.split()
+            if w[:2] == ["boot", "system"] and len(w) >= 3:
+                image = w[-1].split(":")[-1].lstrip("/")
+                if files and image not in files:
+                    found.append((f"{name}: `{ln.strip()}` names {image}, which isn't in flash", (name,)))
+    return found
+
+
+def _config_diff(running: list[str], start: list[str]) -> list[str]:
+    """Lines only one side has, by section: '+ under interface Gi0/0: ip address ...' (running
+    only) or '- ...' (startup only)."""
+
+    def keyed(lines: list[str]) -> set[str]:
+        out = set()
+        for header, body in blocks(lines):
+            out.add(header)
+            out |= {f"{header} :: {b}" for b in body}
+        return out
+
+    r, s = keyed(running), keyed(start)
+    out = []
+    for sign, only in (("+", sorted(r - s)), ("-", sorted(s - r))):
+        for k in only:
+            head, _, body = k.partition(" :: ")
+            what = "running only" if sign == "+" else "saved only"
+            out.append(f"{what}: `{body}` under `{head}`" if body else f"{what}: `{head}`")
+    return out
+
+
+def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]) -> list[Found]:
+    """A host with no network card, a host on a trunk port, a switch's management SVI shut,
+    and RIP auto-summary where a classful network is split."""
+    found: list[Found] = []
+    for d in net.devices:
+        if d.has_ios or d.kind not in ("Pc", "Laptop", "Server", "Printer"):
+            continue
+        wired = [p for p in d if p.type.startswith(("eCopper", "eFiber"))]
+        if not wired and not any(p.link for p in d):
+            found.append((f"{d.name} has no network card (no Ethernet port), so it can't be cabled", (d.name,)))
+        for p in wired:
+            sw = links.get((d.name, p.name))
+            if sw is None or not _is_switch(ios, sw.device):
+                continue
+            me = ios[sw.device.name]
+            if me.mode(sw.name) == "trunk" and not me.routed(sw.name):
+                found.append(
+                    (
+                        f"{d.name} is cabled to {sw.device.name}.{sw.name}, which is a trunk; a host needs an "
+                        "access port in its VLAN",
+                        (d.name, sw.device.name),
+                    )
+                )
+    for name, me in ios.items():
+        d = me.dev
+        if d.kind != "Switch":
+            continue
+        gw = next(
+            (
+                _ip(ln.split()[2])
+                for ln in d.running_config
+                if ln.split()[:2] == ["ip", "default-gateway"] and len(ln.split()) == 3
+            ),
+            None,
+        )
+        for port, (iface, up) in me.addrs.items():
+            if port.startswith("Vlan") and not up and gw is not None and gw in iface.network:
+                found.append(
+                    (
+                        f"{name}.{port} ({iface.with_prefixlen}), its management interface, is shut down, so "
+                        f"{name} can't be reached (`ip default-gateway {gw}` is in its subnet)",
+                        (name,),
+                    )
+                )
+    # RIP auto-summary across a split classful network
+    rip = {n: me for n, me in ios.items() if me.runs("rip")}
+    summarising = {
+        n
+        for n, me in rip.items()
+        if not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
+    }
+    majors: dict[ipaddress.IPv4Network, set[str]] = defaultdict(set)
+    for n, me in rip.items():
+        for i, _u in me.addrs.values():
+            if any(me.covers(p, "", i) is not None for p in me.runs("rip")) and i.network != _classful(i.ip):
+                majors[_classful(i.ip)].add(n)
+    for major, having in majors.items():
+        if len(having) < 2:
+            continue
+        joined: dict[str, set[str]] = {n: {n} for n in having}
+        for link in net.links:
+            try:
+                a, b = link.ports
+            except PktError:
+                continue
+            ia, ib = ios.get(a.device.name), ios.get(b.device.name)
+            if ia is None or ib is None or a.name not in ia.addrs or b.name not in ib.addrs:
+                continue
+            if ia.addrs[a.name][0].ip in major and ib.addrs[b.name][0].ip in major:
+                group = joined.setdefault(a.device.name, {a.device.name}) | joined.setdefault(
+                    b.device.name, {b.device.name}
+                )
+                for m_ in group:
+                    joined[m_] = group
+        pieces = {frozenset(joined[n]) for n in having}
+        culprits = sorted(n for n in having if n in summarising)
+        if len(pieces) > 1 and culprits:
+            parts = " | ".join(", ".join(sorted(p & having)) for p in pieces)
+            found.append(
+                (
+                    f"{major} is split by other networks ({parts}), and {', '.join(culprits)} run RIP with "
+                    "auto-summary on (no `no auto-summary`), so each advertises the whole of it",
+                    tuple(culprits),
                 )
             )
     return found

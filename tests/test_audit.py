@@ -3,6 +3,8 @@
 import subprocess
 import sys
 
+import pytest
+
 import pktlib
 from pktlib import Problem, audit
 
@@ -827,16 +829,14 @@ def test_the_campus_base_audits_clean():
 
 
 def test_a_default_route_not_given_to_ospf():
+    """The router that keeps the default to itself is named; the routers without a way out
+    follow from it and aren't listed again."""
     net = campus_net()
     edit(net.device("R2"), " default-information originate")
-    found_ = audit(net)
-    assert sorted(p.split(" has no route")[0] for p in found_) == ["R1", "R3"]  # both of R2's neighbours
-    p = next(p for p in found_ if p.startswith("R1"))
-    assert p.startswith("R1 has no route to 198.51.100.0/24")
-    assert p.endswith(
-        "R2 reaches it by `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't put that route into OSPF "
-        "(no `default-information originate` under `router ospf 1`)"
-    )
+    assert audit(net) == [
+        "R2 has `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't originate it into OSPF (no "
+        "`default-information originate`), and no other OSPF router has a default"
+    ]
 
 
 def test_a_route_back_that_misses_the_lans():
@@ -1186,3 +1186,162 @@ def test_a_host_in_a_vlan_no_router_serves():
         net,
         "PC3 on SW1.FastEthernet0/3 in VLAN 30 has no router on its segment, though other VLANs on those switches do",
     )
+
+
+# ---- fifth round: checks from troubleshooting labs the audit hadn't seen
+
+
+def test_a_network_statement_that_matches_no_interface():
+    net = routing_net()
+    net.device("R2").config(["router rip", " network 192.16.20.0"])
+    assert found(net, "R2: `network 192.16.20.0` under `router rip` matches none of R2's interfaces")
+
+
+def test_eigrp_as_across_a_cable_even_unaddressed(net):
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/1"].address, b["g0/1"].address = "10.1.0.1/24", "10.2.0.1/24"
+    a.config(["router eigrp 10", " network 10.1.0.0 0.0.0.255"])
+    b.config(["router eigrp 20", " network 10.2.0.0 0.0.0.255"])
+    assert found(net, "EIGRP AS differs across the cable A.GigabitEthernet0/0 to B.GigabitEthernet0/0")
+    assert found(net, "once the link is addressed")
+
+
+def test_two_routers_with_no_protocol_in_common(net):
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a.config(["router rip", " version 2", " network 10.0.0.0"])
+    b.config(["router eigrp 1", " network 10.0.0.0 0.0.0.3"])
+    assert found(net, "A.GigabitEthernet0/0 runs RIP towards B, which runs only EIGRP: they share no routing protocol")
+
+
+def test_default_information_originate_with_no_default():
+    net = campus_net()
+    edit(net.device("R2"), "ip route 0.0.0.0 0.0.0.0 10.0.99.2", None)
+    assert found(net, "R2: `default-information originate` under `router ospf 1`, but R2 has no default route")
+
+
+def test_a_default_route_that_stays_on_its_router_names_the_router():
+    net = campus_net()
+    edit(net.device("R2"), " default-information originate")
+    assert found(net, "R2 has `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't originate it into OSPF")
+
+
+def test_redistribution_into_ospf_without_subnets():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute rip subnets", " redistribute rip")
+    assert found(net, "R3: `redistribute rip` under `router ospf 1` has no `subnets`, so subnets such as")
+
+
+def test_a_host_in_a_vlan_that_exists_only_on_its_switch():
+    """DHCP clients count too: a port in a VLAN created on the access switch alone."""
+    net = campus_net()
+    net.device("ASW").config(["interface fa0/2", " switchport access vlan 121"])  # creates VLAN 121 there
+    assert found(net, "PC3 on ASW.FastEthernet0/2 in VLAN 121 has no router on its segment")
+
+
+def test_a_host_cut_off_by_a_shut_uplink_and_a_pruned_trunk():
+    """Two switches each joined to the router's switch and to each other: shut one uplink and
+    prune the host's VLAN from the cross link, and the host has no path to its gateway."""
+    net = switching_net()
+    sw1, sw2 = net.device("SW1"), net.device("SW2")
+    sw1["fa0/24"].connect(sw2["fa0/24"])
+    for s in (sw1, sw2):
+        s.config(["interface fa0/24", " switchport mode trunk", " switchport trunk native vlan 99"])
+    assert audit(net) == []
+    sw2.config(["interface fa0/1", " shutdown", "interface fa0/24", " switchport trunk allowed vlan 10,99"])
+    assert found(net, "PC2 on SW2.FastEthernet0/2 in VLAN 20 has no router on its segment")
+    assert found(net, "SW2.FastEthernet0/1 (to SW0) is shut down")
+
+
+def test_a_host_left_in_vlan_1():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    for n, port in ((3, "fa0/3"), (4, "fa0/4")):
+        net.pc(f"P{n}", ip=f"192.168.10.{n}/24", gateway="192.168.10.1")["fa0"].connect(sw1[port])
+    sw1.config(["interface fa0/3", " switchport mode access", " switchport access vlan 10"])
+    # its gateway's VLAN says which VLAN it should be in
+    assert found(net, "P4 is on SW1.FastEthernet0/4 in VLAN 1, but its gateway 192.168.10.1")
+
+
+def test_a_powered_off_router_comes_first():
+    net = routing_net()
+    net.device("R4").engine.find("POWER").text = "false"
+    found_ = audit(net)
+    assert found_[0] == "R4 is powered off, and it is the gateway of PC1: nothing passes through it"
+
+
+def test_config_for_a_port_with_no_module(net):
+    r = net.router("R", "2911")
+    r.running_config = [*r.running_config[:-1], "interface Serial0/0/0", " ip address 10.0.0.1 255.255.255.252", "end"]
+    assert found(net, "R has no Serial0/0/0 (no module fitted for it), but its config has `interface Serial0/0/0`")
+
+
+def test_a_host_with_no_network_card_and_a_host_on_a_trunk():
+    net = switching_net()
+    pc = net.pc("NONIC")
+    for slot in pc.slots:
+        if slot.removable and slot.module is not None and slot.model and "NM" in slot.model:
+            pc.remove_module(slot.path)
+    if any(p.type.startswith("eCopper") for p in pc):
+        pytest.skip("the PC template's NIC can't be removed here")
+    assert found(net, "NONIC has no network card")
+
+
+def test_a_host_on_a_trunk_port():
+    net = switching_net()
+    net.device("SW1").config(["interface fa0/2", " switchport mode trunk"])
+    assert found(net, "PC1 is cabled to SW1.FastEthernet0/2, which is a trunk")
+
+
+def test_a_shut_management_interface():
+    net = campus_net()
+    asw = net.device("ASW")
+    asw.config(
+        ["interface vlan 99", " ip address 10.10.99.3 255.255.255.0", " shutdown", "ip default-gateway 10.10.99.1"]
+    )
+    assert found(net, "ASW.Vlan99 (10.10.99.3/24), its management interface, is shut down")
+
+
+def test_rip_auto_summary_over_a_split_network(net):
+    """172.16.1.0/24 and 172.16.2.0/24 on routers joined by a 10.0.0.0 link: the classful
+    172.16.0.0/16 is split, and auto-summary advertises all of it from both."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0"])
+    assert found(net, "172.16.0.0/16 is split by other networks (")
+    for r in (a, b):
+        r.config(["router rip", " no auto-summary"])
+    assert not found(net, "is split by other networks")
+
+
+def test_nothing_saved_and_a_startup_config_that_brings_a_fault_back():
+    net = routing_net()
+    r1 = net.device("R1")
+    start = r1.engine.find("STARTUPCONFIG")
+    for line in list(start):
+        start.remove(line)
+    assert found(net, "R1 has nothing saved: a reload loses its whole config")
+    net = routing_net()
+    r1 = net.device("R1")
+    import xml.etree.ElementTree as ET
+
+    start = r1.engine.find("STARTUPCONFIG")
+    old = [ln.text for ln in start]
+    for line in list(start):
+        start.remove(line)
+    for text in old:
+        if text != " network 10.0.0.0":
+            ET.SubElement(start, "LINE").text = text
+    assert found(net, "R1's startup-config differs from its running-config (running only: `network 10.0.0.0`")
+    assert found(net, "After a reload: R1 and R2 both run RIP")
+
+
+def test_a_config_register_that_skips_the_startup_config():
+    net = routing_net()
+    net.device("R1").engine.find("CONFIG_REGISTER").text = str(0x2142)
+    assert found(net, "R1's config register is 0x2142, not 0x2102: 0x2142 ignores the startup-config at boot")

@@ -248,6 +248,16 @@ an addressed router port or hosts, a router link or host LAN its router's routin
 leave out (shut or misaddressed too), RIP versions that differ across a cable, a host with no
 gateway on a LAN with a router port, and a host in a VLAN no router serves.
 
+Also physical and saved state: a powered-off device others depend on (sorted first), config
+for a port whose module isn't fitted, a host with no network card or on a trunk port, and what
+a reload would do: nothing saved, a startup-config that differs (listed by section), a fault
+only the startup-config has ("After a reload: ..."), a config register other than 0x2102, a
+`boot system` image missing from flash. Routing per router, whatever its links' state: a
+`network` statement matching no interface, EIGRP AS across a cable, two routers with no
+protocol in common, `default-information originate` with no default (or a default nobody
+originates), redistribution into OSPF without `subnets`, RIP auto-summary over a classful
+network that other networks split.
+
 ACLs are read only for those two contradictions. An ACL that denies traffic on purpose (one
 subnet kept from another) is policy the file can't judge, and isn't reported. A shut port with
 no cable doesn't count for duplicate addresses or as a gateway.

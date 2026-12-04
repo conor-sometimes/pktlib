@@ -221,11 +221,43 @@ def audit(net: Network, *, hardening: bool = False) -> list[Problem]:
     """Everything wrong that can be seen in the file, one Problem each; with
     `hardening=True`, also the security settings in `hardening()`."""
     problems = _audit(net)
+    problems += _after_reload(net, problems)
     if hardening:
         problems += _hardening(net)
     problems = fold(problems)
     annotate(net, problems)
     return problems
+
+
+def _after_reload(net: Network, now: list[Problem]) -> list[Problem]:
+    """Faults that only the saved configs have: what a reload would bring back."""
+    from ._netlogic import _meaningful, startup_config
+
+    if not net.edition:  # a release pktlib hasn't checked: its saved config may be stored otherwise
+        return []
+    swap = {}
+    for d in net.devices:
+        if not d.has_ios or d.kind not in ("Router", "Switch", "MultiLayerSwitch"):
+            continue
+        start = startup_config(d)
+        if start is not None and _meaningful(start) != _meaningful(d.running_config):
+            swap[d.name] = start
+    if not swap:
+        return []
+    try:
+        copy = Network.from_bytes(net.to_bytes(), strict=False)
+        for name, lines in swap.items():
+            copy.device(name).running_config = lines
+        later = _audit(copy)
+    except PktError:
+        return []
+    seen = {str(p) for p in now}
+    out = []
+    for p in later:
+        if str(p) in seen or "startup-config" in p or "nothing saved" in p:
+            continue
+        out.append(Problem(f"After a reload: {p}", *p.devices))
+    return out
 
 
 def _audit(net: Network) -> list[Problem]:

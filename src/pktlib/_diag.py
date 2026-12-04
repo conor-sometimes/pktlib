@@ -45,6 +45,7 @@ PORT_RE = re.compile(
     r"|Port-channel|Loopback)[0-9](?:[0-9/.]*[0-9])?)"
 )
 SEVERITY_ORDER = {"error": 0, "warning": 1, "note": 2}
+FIRST = {"PT0208", "PT0209", "PT1006"}  # physical faults: everything behind them follows
 
 
 class Evidence(NamedTuple):
@@ -284,7 +285,7 @@ def render_pretty(
 def _render_pretty(problems: Sequence[Problem], path: str, *, colour: bool, cols: int | None) -> str:
     cols = cols or width()
     blocks_: list[str] = []
-    for p in sorted(problems, key=lambda p: SEVERITY_ORDER[p.severity]):
+    for p in sorted(problems, key=lambda p: (SEVERITY_ORDER[p.severity], p.code not in FIRST)):
         lines: list[str] = []
         head = f"{p.severity}[{p.code}]"
         lines.append(f"{_paint(colour, p.severity, head)}{_paint(colour, 'bold', ': ' + p.heading)}")

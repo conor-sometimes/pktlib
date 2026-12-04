@@ -7,6 +7,14 @@ a test fails if it's out of date.
 Severity: **error** breaks connectivity or the file contradicts itself; **warning** is likely
 wrong but could be meant; **note** is good practice a marker looks for (`--hardening`).
 
+## PT14xx: saved config and boot
+
+### PT1404: a fault a reload brings back (error)
+
+Audited with each device's startup-config in place of its running-config, the file has a fault it doesn't have now: a reload (or a power cycle) brings it back.
+- why: the saved startup-config has this fault; the running config doesn't
+- fix: fix the running config if needed, then `copy running-config startup-config` on the device named
+
 ## PT01xx: addressing
 
 ### PT0101: not an IPv4 address and mask (error)
@@ -546,6 +554,124 @@ VTY lines on a device with an RSA key should take SSH only.
 RIP v2 summarises at classful boundaries unless told not to.
 - why: labs ask for `no auto-summary` with version 2; it matters with discontiguous networks
 - fix: on {dev}: router rip / no auto-summary
+
+## PT02xx: links and cables
+
+### PT0208: a powered-off device others depend on (error)
+
+A device that is cabled to others, or is their gateway, is switched off.
+- why: nothing passes through a device that's switched off; everything behind it follows from this
+- fix: click {dev}, Physical tab, and press the power button
+
+### PT0209: config for a port whose module isn't fitted (error)
+
+The config names an interface that only exists with a module the device doesn't have.
+- why: the module that has this port isn't in the router, so the port, and any cable to it, doesn't exist
+- fix: on {dev}: power off, fit the module (a WIC/HWIC for serial ports), power on, re-cable
+
+## PT05xx: routing (any protocol) and static routes
+
+### PT0515: a network statement that matches no interface (error)
+
+Each network statement should match at least one of the router's interfaces.
+- why: a statement that matches no interface puts nothing into the protocol
+- fix: on {dev}: {proc} / no {line}, then a statement for the network meant
+
+### PT0516: no routing protocol in common across a cable (error)
+
+Two routers cabled together run different routing protocols with none in common.
+- why: the two routers never exchange routes over this link, and nobody redistributes between them here
+- fix: run one protocol on both ends of the link (or redistribute on a router that runs both)
+
+### PT0517: `default-information originate` with no default (error)
+
+OSPF originates a default only when the router has a default route of its own, unless `always` is given.
+- why: without `always`, a router sends a default only when it has one itself
+- fix: on {dev}: ip route 0.0.0.0 0.0.0.0 <next hop to the outside> (or `default-information originate always`)
+
+### PT0518: a default route kept to one router (error)
+
+The only router with a default route doesn't share it with the rest of its OSPF network.
+- why: the other OSPF routers have no way out
+- fix: on {dev}: router ospf <id> / default-information originate
+
+## PT07xx: OSPF
+
+### PT0708: redistribution into OSPF without `subnets` (error)
+
+Redistributing subnetted routes into OSPF needs `subnets`.
+- why: without `subnets`, OSPF takes in only whole classful networks
+- fix: on {dev}: {proc} / {line} subnets
+
+## PT08xx: EIGRP
+
+### PT0803: EIGRP AS differs across a cable (error)
+
+Two routers cabled together run EIGRP with different AS numbers (whatever the link's addressing).
+- why: routers in different autonomous systems never become neighbours
+- fix: use one AS number: router eigrp <AS> on both
+
+## PT06xx: RIP
+
+### PT0603: RIP auto-summary over a split classful network (warning)
+
+Subnets of one classful network sit on routers separated by other networks, and RIP summarises them.
+- why: each router advertises the whole classful network, so routes to the far subnets get confused
+- fix: on each router named: router rip / no auto-summary
+
+## PT03xx: switching, VLANs and VTP
+
+### PT0325: a switch's management interface is shut (warning)
+
+The SVI in the subnet of a switch's default gateway is shut down.
+- why: the switch can't be reached for management
+- fix: on {dev}: interface {port} / no shutdown
+
+### PT0326: a host left in VLAN 1 (warning)
+
+A host port with no VLAN set, among host ports that all have one.
+- why: every other host port on the switch is in a VLAN of its own
+- fix: on {dev}: interface {port} / switchport mode access / switchport access vlan <the host's VLAN>
+
+## PT10xx: hosts and gateways
+
+### PT1006: a host with no network card (error)
+
+A PC, server or printer has no Ethernet port.
+- why: without a NIC the host can't be cabled
+- fix: on {host}: power off, fit a NIC module (PT-HOST-NM-1CFE), power on, cable it
+
+### PT1007: a host on a trunk port (error)
+
+A host's switch port should be an access port in the host's VLAN.
+- why: the host lands in the trunk's native VLAN
+- fix: on {dev}: interface {port} / switchport mode access / switchport access vlan <the host's VLAN>
+
+## PT14xx: saved config and boot
+
+### PT1401: nothing saved (warning)
+
+A configured device has no startup-config.
+- why: a reload loses the whole config
+- fix: on {dev}: copy running-config startup-config
+
+### PT1402: the saved config differs from the running one (warning)
+
+A device's startup-config isn't its running-config.
+- why: a reload goes back to the saved config
+- fix: on {dev}: copy running-config startup-config (once the running config is right)
+
+### PT1403: a config register that skips the saved config (error)
+
+The config register isn't the normal 0x2102.
+- why: 0x2142 boots without reading the startup-config (password recovery)
+- fix: on {dev}: config-register 0x2102 / copy running-config startup-config
+
+### PT1405: a boot image that isn't in flash (error)
+
+A `boot system` line names a file flash doesn't have.
+- why: the router can't boot that image
+- fix: on {dev}: no {line}, or copy the image to flash
 
 ## PT13xx: the network model (pings traced end to end)
 

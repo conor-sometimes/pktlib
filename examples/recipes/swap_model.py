@@ -41,8 +41,9 @@ def sample() -> pktlib.Network:
         pc = net.pc(f"PC{n}", at=(r.xy[0], 300), ip=f"192.168.{n}.10/24", gateway=f"192.168.{n}.1")
         r["fa0/0"].connect(pc["fa0"])
         r["fa0/0"].address = f"192.168.{n}.1/24"
-    for r in routers:
-        r.config("router ospf 1\n network 10.0.0.0 0.0.255.255 area 0\n network 192.168.0.0 0.0.255.255 area 0")
+    for r in routers:  # each router's network statements cover only networks it has
+        lan = "\n network 192.168.0.0 0.0.255.255 area 0" if r in (routers[0], routers[-1]) else ""
+        r.config("router ospf 1\n network 10.0.0.0 0.0.255.255 area 0" + lan)
     net.ping("PC1", "PC2", scenario="End to end")
     net.ping("PC1", "R1", ip="10.0.0.2", scenario="End to end")
     net.save("sample.pkt")

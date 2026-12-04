@@ -4,6 +4,25 @@
 
 ### Added
 
+- Fifth round of audit checks, from troubleshooting labs:
+  - a powered-off device others depend on (reported first)
+  - config for a port whose module isn't fitted
+  - a host with no network card, a host on a trunk port, a host left in VLAN 1
+  - a `network` statement that matches no interface
+  - EIGRP AS across a cable whatever its addressing
+  - two routers with no routing protocol in common
+  - `default-information originate` with no default, and a default kept to one router
+  - redistribution into OSPF without `subnets`
+  - a switch's management SVI shut
+  - RIP auto-summary over a split classful network
+  - DHCP clients in a VLAN no router serves
+  - the shut uplink or pruned trunk that cuts a host off
+- Saved config: a configured device with nothing saved, a startup-config that differs from the
+  running-config, a fault that only the startup-config has ("After a reload: ..."), a config
+  register other than 0x2102, a `boot system` image that isn't in flash.
+  These run on files saved by Packet Tracer 8.2 only: older releases may store the saved config
+  differently, and that has not been checked.
+
 - `pktlib audit` prints findings like rustc: `error[PT0303]: title`, the location, the config
   lines with carets under the bad token, `= note:` and `= help:` lines, errors first, and a
   summary line. Colour on a terminal (`--color auto|always|never`, `NO_COLOR`);
