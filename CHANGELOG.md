@@ -30,6 +30,10 @@
   transit switch missing a VLAN, layer 3 switch checks, switch management default gateways,
   OSPF stub flag and backbone in pieces, EIGRP K-values. A troubleshooting set built on two
   new networks: 19 of 19 faults noticed in the three files the checks could be compared with.
+- Fourth round, for stacked faults: a copper cable of the wrong kind, a router port with no
+  address facing an addressed port or hosts, routing statements judged cable by cable (so a
+  missing `network` line shows even when the link's addressing is broken too), RIP versions
+  across a cable, a host with no gateway on a router's LAN, a host in a VLAN no router serves.
 - Files from Packet Tracer 5.3 name a PC's port "FastEthernet" in the cable record: it now
   resolves to the device's only FastEthernet port. `audit()` reports a cable it can't follow
   instead of stopping. `pktlib audit` reads a file leniently if a strict read fails, and says

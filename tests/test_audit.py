@@ -1093,3 +1093,92 @@ def test_cli_audit_says_when_the_edition_is_untested(tmp_path):
     run = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(f)], capture_output=True, text=True)
     assert run.returncode == 0 and "nothing found" in run.stdout
     assert "saved by Packet Tracer 6.2.0.0052, which pktlib wasn't tested on" in run.stderr
+
+
+# ---- fourth round: faults a troubleshooting lab stacks on one link
+
+
+def test_the_wrong_cable_type(net):
+    """The cable connect() picks is the one each pair of ports was seen coming up on in Packet
+    Tracer 8.2; the other kind is reported. Gigabit at both ends came up on either."""
+    sw, r = net.switch("SW"), net.router("R", "1841")
+    pc = net.pc("PC", ip="10.0.0.10/24")
+    pc["fa0"].connect(sw["fa0/1"], cable="cross")
+    r["fa0/0"].connect(sw["fa0/2"])
+    assert found(
+        net,
+        "PC.FastEthernet0 to SW.FastEthernet0/1 is a cross-over cable; "
+        "Packet Tracer brings this link up only with a straight-through",
+    )
+    sw2 = net.switch("SW2")
+    sw["fa0/3"].connect(sw2["fa0/3"], cable="straight")
+    assert found(
+        net,
+        "SW.FastEthernet0/3 to SW2.FastEthernet0/3 is a straight-through cable; "
+        "Packet Tracer brings this link up only with a cross-over",
+    )
+    sw["g0/1"].connect(sw2["g0/1"], cable="straight")
+    assert not found(net, "SW.GigabitEthernet0/1 to SW2")
+
+
+def test_a_router_port_with_no_address_facing_an_addressed_one():
+    net = routing_net()
+    r = net.device("R2")
+    r.running_config = [ln for ln in r.running_config if ln != " ip address 10.0.12.2 255.255.255.0"]
+    assert found(net, "R2.Serial0/0/0 has no IP address, but it's cabled to R1.Serial0/0/0 (10.0.12.1/24)")
+
+
+def test_a_router_port_with_no_address_facing_hosts():
+    net = routing_net()
+    r = net.device("R4")
+    r.running_config = [ln for ln in r.running_config if ln != " ip address 192.168.4.1 255.255.255.0"]
+    assert found(net, "R4.FastEthernet0/0 has no IP address, but hosts are on its segment: PC1")
+
+
+def test_a_missing_network_statement_is_reported_when_the_link_is_misaddressed_too():
+    """Labs stack a wrong address and a missing network line on one link: report both."""
+    net = routing_net()
+    edit(net.device("R2"), " ip address 10.0.12.2 255.255.255.0", " ip address 10.0.13.2 255.255.255.0")
+    edit(net.device("R1"), " network 10.0.0.0")
+    assert found(net, "are cabled together but in different subnets")
+    assert found(
+        net,
+        "R1.Serial0/0/0 (10.0.12.1/24) is cabled to R2, which runs RIP too, "
+        "but R1's RIP network statements don't cover it",
+    )
+
+
+def test_rip_version_across_a_cable_even_when_the_link_is_misaddressed():
+    net = routing_net()
+    edit(net.device("R4"), " version 2")
+    edit(net.device("R4"), " ip address 10.0.34.2 255.255.255.0", " ip address 10.0.43.2 255.255.255.0")
+    assert found(
+        net,
+        "RIP version mismatch across the cable R3.Serial0/0/1 to R4.Serial0/0/0: R3 runs version 2, R4 runs version 1",
+    )
+
+
+def test_a_shut_lan_is_still_checked_for_its_network_statement():
+    net = routing_net()
+    edit(net.device("R5"), " network 192.168.5.0 0.0.0.255 area 10")
+    net.device("R5").config(["interface fa0/1", " shutdown"])
+    assert found(net, "R5.FastEthernet0/1 (192.168.5.0/24, with PC2) isn't in any of R5's OSPF network statements")
+
+
+def test_a_host_with_no_gateway_on_a_lan_whose_router_port_is_misaddressed():
+    net = routing_net()
+    net.device("PC1").set_ip("192.168.4.10/24", "")
+    edit(net.device("R4"), " ip address 192.168.4.1 255.255.255.0", " ip address 192.168.44.1 255.255.255.0")
+    assert found(net, "PC1 has no default gateway, and R4 is on its LAN")
+
+
+def test_a_host_in_a_vlan_no_router_serves():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    net.device("SW0").add_vlan(30)
+    sw1.config(["interface fa0/3", " switchport mode access", " switchport access vlan 30"])
+    net.pc("PC3", ip="192.168.30.10/24", gateway="192.168.30.1")["fa0"].connect(sw1["fa0/3"])
+    assert found(
+        net,
+        "PC3 on SW1.FastEthernet0/3 in VLAN 30 has no router on its segment, though other VLANs on those switches do",
+    )

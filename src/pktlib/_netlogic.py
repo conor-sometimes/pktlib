@@ -302,6 +302,7 @@ def check(net: Network, earlier: Iterable[Found] = ()) -> list[Found]:
     found += _switching(net, ios, links)
     found += _hosts(net, ios, links)
     found += _ports_more(net, ios, links)
+    found += _cables(net)
     found += _channels(net, ios)
     found += _third(net, ios, links)
     found += _routing(net, ios)
@@ -1553,4 +1554,33 @@ def _third(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port]
                     if ln2.split()[:1] in (["standby"], ["vrrp"], ["glbp"])
                 ):
                     found.append((f"{name}: `ip default-gateway {gw}`: no device in the file has {gw}", (name,)))
+    return found
+
+
+_NAMES = {"straight": "straight-through", "cross": "cross-over"}
+
+
+def _cables(net: Network) -> list[Found]:
+    """A copper cable of the wrong kind. The kind each pair of ports needs is the one
+    `connect()` picks, each seen bringing a link up in Packet Tracer 8.2 (docs/packet-tracer.md);
+    gigabit ports came up on either, so a link with gigabit at both ends is left alone."""
+    found: list[Found] = []
+    for link in net.links:
+        if link.cable not in _NAMES:
+            continue
+        try:
+            a, b = link.ports
+        except PktError:
+            continue
+        if a.type == b.type == "eCopperGigabitEthernet":
+            continue
+        want = net.auto_cable(a, b)
+        if want in _NAMES and want != link.cable:
+            found.append(
+                (
+                    f"{a.device.name}.{a.name} to {b.device.name}.{b.name} is a {_NAMES[link.cable]} cable; "
+                    f"Packet Tracer brings this link up only with a {_NAMES[want]}",
+                    (a.device.name, b.device.name),
+                )
+            )
     return found

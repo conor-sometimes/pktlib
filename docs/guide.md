@@ -207,6 +207,13 @@ a routed port facing a trunk. Switches: an `ip default-gateway` outside the mana
 or that no device has, a switch between two users of a VLAN that doesn't have it. OSPF: a
 stub flag on one side of a link, area 0 in pieces. EIGRP: K-values that differ.
 
+Faults a troubleshooting lab stacks on one link are each reported, whether or not the link
+works yet: a copper cable of the wrong kind (the kind `connect()` picks, each seen coming up
+in Packet Tracer; gigabit at both ends is left alone), a router port with no address facing
+an addressed router port or hosts, a router link or host LAN its router's routing statements
+leave out (shut or misaddressed too), RIP versions that differ across a cable, a host with no
+gateway on a LAN with a router port, and a host in a VLAN no router serves.
+
 ACLs are read only for those two contradictions. An ACL that denies traffic on purpose (one
 subnet kept from another) is policy the file can't judge, and isn't reported. A shut port with
 no cable doesn't count for duplicate addresses or as a gateway.

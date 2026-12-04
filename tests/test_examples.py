@@ -55,7 +55,9 @@ def test_practice_lab_is_seeded(tmp_path, monkeypatch):
     runpy.run_path(str(example("practice_lab.py")), run_name="__main__")
     assert (tmp_path / "practice_lab_answers.txt").read_text() == first
     problems = audit(pktlib.load(tmp_path / "practice_lab.pkt"))
-    assert problems and all("shut down" in p or "isn't any router" in p for p in problems)  # routers left for you
+    assert problems and all(  # routers left for you
+        "shut down" in p or "isn't any router" in p or "has no IP address" in p for p in problems
+    )
 
 
 def test_audit_catches_problems(routed):

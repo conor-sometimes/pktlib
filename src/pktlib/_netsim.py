@@ -43,6 +43,7 @@ from ._netlogic import (
 Net = ipaddress.IPv4Network
 Addr = ipaddress.IPv4Address
 HOSTS = {"Pc", "Laptop", "Server", "Printer"}
+_ESW = {"HWIC-4ESW", "NM-ESW-161", "NIM-ES2-4"}  # EtherSwitch cards: their ports are switch ports
 OPAQUE_LINES = ("router bgp", "ip nat", "interface Tunnel", "vrf ", "ip vrf", "route-map", "crypto map")
 AD = {"connected": 0, "static": 1, "eigrp": 90, "ospf": 110, "rip": 120, "eigrp-ext": 170}
 
@@ -107,6 +108,7 @@ class Model:
     tables: dict[str, list[Route]] = field(default_factory=dict)
     findings: list[Found] = field(default_factory=list)
     virtual: set[Addr] = field(default_factory=set)  # HSRP and friends
+    port_seg: dict[tuple[str, str], object] = field(default_factory=dict)  # router port -> its segment
 
 
 # ---------------------------------------------------------------- layer 2
@@ -187,7 +189,7 @@ def _layer2(m: Model, *, hopeful: bool = False) -> None:
             a, b = link.ports
         except PktError:
             continue
-        if _down(m, a) or _down(m, b):
+        if not hopeful and (_down(m, a) or _down(m, b)):
             continue
         da, db = a.device, b.device
         for d in (da, db):
@@ -290,12 +292,12 @@ def _layer2(m: Model, *, hopeful: bool = False) -> None:
             m.opaque.add(n)
 
         for name, (iface, up) in me.addrs.items():
-            if not up:
+            if not up and not hopeful:
                 continue
             if name in me.dev.ports and net.link_at(me.dev, name) is None:
                 continue
             parent = name.split(".")[0]
-            if "." in name and (parent not in me.dev.ports or not me.dev.ports[parent].up):
+            if "." in name and (parent not in me.dev.ports or not (me.dev.ports[parent].up or hopeful)):
                 continue
             seg = u.find(("if", n, name))
             m.l3.append(L3(n, name, iface, seg))
@@ -314,6 +316,11 @@ def _layer2(m: Model, *, hopeful: bool = False) -> None:
             m.seg_devices[u.find(x)].add(str(node_[1]))
     for nd, who in marks:
         m.seg_devices[u.find(nd)].add(who)
+    for n, me in ios.items():  # every router port's segment, addressed or not
+        if me.dev.kind == "Router" or n in m.routers:
+            for p in me.dev:
+                if p.link is not None:
+                    m.port_seg[(n, p.name)] = u.find(("if", n, p.name))
     for d in net.devices:
         if d.has_ios or d.kind not in HOSTS:
             continue
@@ -1062,18 +1069,19 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
     _layer2(m)
     _dhcp(m)
     found = list(m.findings)
-    named = {d for _t, devs in list(earlier) + found for d in devs}
-    said = " ".join(t for t, _d in list(earlier) + found)
-    hosts = sorted((h for h in m.hosts.values() if h.ip is not None and h.name not in m.opaque), key=lambda h: h.name)
-    if len(hosts) < 2:
-        return found
-    tables = _routing(m, hopeful=False)
     mh = Model(net, ios)  # what it would do with every plain finding put right
     _layer2(mh, hopeful=True)
     _dhcp(mh)
     for h in mh.hosts.values():  # same addresses as the real run
         if h.name in m.hosts:
             h.ip, h.gateway = m.hosts[h.name].ip, m.hosts[h.name].gateway
+    found += _gaps(m, mh, list(earlier) + found)
+    named = {d for _t, devs in list(earlier) + found for d in devs}
+    said = " ".join(t for t, _d in list(earlier) + found)
+    hosts = sorted((h for h in m.hosts.values() if h.ip is not None and h.name not in m.opaque), key=lambda h: h.name)
+    if len(hosts) < 2:
+        return found
+    tables = _routing(m, hopeful=False)
     hopeful = _routing(mh, hopeful=True)
     nat = any(ln.startswith("ip nat") for me in ios.values() for ln in me.dev.running_config)
     unsure = any(  # routing the model doesn't follow: then it says nothing about missing routes
@@ -1105,7 +1113,7 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
                 continue  # it routes nothing at all: what it's meant to reach isn't in the file
             if stop.kind == "route" and nat and d.ip is not None and d.ip.ip.is_private:
                 continue  # behind NAT a private address is meant to be unreachable from outside
-            if stop.kind in ("route", "loop", "hop"):
+            if stop.kind in ("route", "loop", "hop", "gateway", "deliver"):
                 try:
                     again = _trace(mh, hopeful, mh.hosts[s.name], mh.hosts[d.name])
                     if again is None or again.key != stop.key:
@@ -1126,6 +1134,173 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
             continue  # the static route it rests on is already reported
         found.append((text, devs))
     return found
+
+
+def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
+    """Faults a troubleshooting lab stacks on one link, judged per router whether or not the
+    link works yet: a router port with no address facing an addressed one or hosts, a link or
+    LAN its router's routing statements leave out, RIP versions that differ across a cable,
+    and hosts with no gateway or no router in their VLAN."""
+    said = [t for t, _d in earlier]
+    out: list[Found] = []
+    net, ios = m.net, m.ios
+    hosts_on: dict[object, list[str]] = defaultdict(list)  # by cable, shut ports and all
+    for h in mh.hosts.values():
+        hosts_on[h.seg].append(h.name)
+
+    def known(prefix: str, *bits: str) -> bool:
+        return any(t.startswith(prefix) and all(b in t for b in bits) for t in said)
+
+    # a router port with no address
+    for (n, port), seg in sorted(mh.port_seg.items(), key=lambda kv: kv[0]):
+        me = ios[n]
+        if n in m.opaque or port not in me.dev.ports or (me.dev.kind in SWITCHES and not me.routed(port)):
+            continue
+        if port in me.addrs or me.tags(port) or me.dev.ports[port].module in _ESW:
+            continue
+        link = net.link_at(n, port)
+        if link is None:
+            continue
+        far = link.other(me.dev[port])
+        fi = ios.get(far.device.name)
+        if fi is not None and far.name in fi.addrs and (far.device.kind == "Router" or fi.routed(far.name)):
+            out.append(
+                (
+                    f"{n}.{port} has no IP address, but it's cabled to {far.device.name}.{far.name} "
+                    f"({fi.addrs[far.name][0].with_prefixlen})",
+                    (n, far.device.name),
+                )
+            )
+            continue
+        users = sorted(hosts_on.get(seg, []))
+        if users and not any(i.seg == seg for i in mh.l3):
+            out.append((f"{n}.{port} has no IP address, but hosts are on its segment: {', '.join(users)}", (n, *users)))
+
+    # links and LANs left out of the routing statements, and RIP versions, cable by cable
+    for link in net.links:
+        try:
+            a, b = link.ports
+        except PktError:
+            continue
+        for p, q in ((a, b), (b, a)):
+            n = p.device.name
+            mi = ios.get(n)
+            if mi is None or n not in m.routers or p.name not in mi.addrs:
+                continue
+            iface = mi.addrs[p.name][0]
+            qn = q.device.name
+            them = ios.get(qn)
+            if them is None or qn not in m.routers:
+                continue
+            for kind in IGPS:
+                ours, theirs = mi.runs(kind), them.runs(kind)
+                if not ours or not theirs:
+                    continue
+                if any(mi.covers(pr, p.name, iface) is not None for pr in ours):
+                    continue
+                other_shared = any(
+                    any(mi.covers(pr, p.name, iface) is not None for pr in mi.runs(k)) and them.runs(k)
+                    for k in IGPS
+                    if k != kind
+                )
+                q_cov = q.name in them.addrs and any(
+                    them.covers(pr, q.name, them.addrs[q.name][0]) is not None for pr in theirs
+                )
+                if other_shared and not q_cov:
+                    continue  # the link runs another protocol both share: a design choice
+                q_same = q.name in them.addrs and them.addrs[q.name][0].network == iface.network
+                if q_same and not q_cov:
+                    continue  # neither end runs it on a working link: a boundary, by design
+                if known(f"{n} and {qn} both run {NAMES[kind]}") or known(
+                    f"{qn} and {n} both run {NAMES[kind]}", f"{n}.{p.name}"
+                ):
+                    continue
+                out.append(
+                    (
+                        f"{n}.{p.name} ({iface.with_prefixlen}) is cabled to {qn}, which runs {NAMES[kind]} too, "
+                        f"but {n}'s {NAMES[kind]} network statements don't cover it",
+                        (n, qn),
+                    )
+                )
+        if a.device.has_ios and b.device.has_ios:
+            ia, ib = ios.get(a.device.name), ios.get(b.device.name)
+            if ia is None or ib is None or not ia.runs("rip") or not ib.runs("rip"):
+                continue
+            va, vb = ia.rip_version(ia.runs("rip")[0]), ib.rip_version(ib.runs("rip")[0])
+            if va != vb and not known("RIP version mismatch", f"{a.device.name}.{a.name}", f"{b.device.name}.{b.name}"):
+                say = {1: "version 1 (no `version 2`)", 2: "version 2"}
+                out.append(
+                    (
+                        f"RIP version mismatch across the cable {a.device.name}.{a.name} to {b.device.name}.{b.name}: "
+                        f"{a.device.name} runs {say[va]}, {b.device.name} runs {say[vb]}",
+                        (a.device.name, b.device.name),
+                    )
+                )
+
+    # a LAN with hosts on its segment that the router's protocols leave out (shut or misaddressed too)
+    for (n, port), seg in sorted(mh.port_seg.items(), key=lambda kv: kv[0]):
+        me = ios[n]
+        igps = [p for p in me.procs if p.kind in IGPS]
+        users = sorted(hosts_on.get(seg, []))
+        if not igps or not users or port not in me.addrs or n in m.opaque:
+            continue
+        if any(_starts(ln, "redistribute", "connected") is not None for p in me.procs for ln in p.body):
+            continue
+        if any(_starts(ln, "default-information", "originate") is not None for p in me.procs for ln in p.body):
+            continue
+        iface = me.addrs[port][0]
+        if any(me.covers(p, port, iface) is not None for p in igps) or any(t.startswith(f"{n}.{port} (") for t in said):
+            continue
+        if sum(1 for o, x in ios.items() if o != n and o in m.routers and any(q.kind in IGPS for q in x.procs)) == 0:
+            continue
+        mine = {i.ip for i, _u in me.addrs.values()}
+        if any(
+            prefix.supernet_of(iface.network) and len(ln.split()) > 4 and _ip(ln.split()[4]) in mine
+            for o, x in ios.items()
+            if o != n
+            for prefix, ln in x.statics
+        ):
+            continue
+        kinds = " and ".join(sorted({NAMES[p.kind] for p in igps}))
+        out.append(
+            (
+                f"{n}.{port} ({iface.network}, with {', '.join(users)}) isn't in any of {n}'s {kinds} network "
+                f"statements, so {n} doesn't advertise it",
+                (n,),
+            )
+        )
+
+    # hosts: no gateway though a router is on the segment; no router in the host's VLAN
+    routed_segs = {i.seg for i in mh.l3 if i.dev in mh.routers} | set(mh.port_seg.values())
+    for h in sorted(mh.hosts.values(), key=lambda h: h.name):
+        if h.dhcp or h.name in m.opaque or h.ip is None:
+            continue
+        if (
+            h.gateway is None
+            and h.seg in routed_segs
+            and not any(t.startswith(f"{h.name} has no default gateway") for t in said)
+        ):
+            near = sorted({r for (r, _p), seg in mh.port_seg.items() if seg == h.seg})
+            out.append(
+                (f"{h.name} has no default gateway, and {', '.join(near) or 'a router'} is on its LAN", (h.name, *near))
+            )
+        if h.seg not in routed_segs and any(s in routed_segs for s in _same_switches(mh, h)):
+            if any(set(d) & (mh.seg_devices.get(h.seg, set()) - {h.name}) for _t, d in earlier):
+                continue  # a finding already names a device on its segment
+            where = _access_port(mh, h)
+            out.append(
+                (
+                    f"{h.name}{where or ''} has no router on its segment, though other VLANs on those switches do",
+                    (h.name,),
+                )
+            )
+    return out
+
+
+def _same_switches(m: Model, h: Host) -> set[object]:
+    """Segments of other hosts on the same switches as h."""
+    sws = {d for d in m.seg_devices.get(h.seg, set()) if d in m.ios and m.ios[d].dev.kind in SWITCHES}
+    return {seg for seg, devs in m.seg_devices.items() if seg != h.seg and devs & sws}
 
 
 def _lonely_statics(m: Model) -> list[tuple[Found, str]]:
