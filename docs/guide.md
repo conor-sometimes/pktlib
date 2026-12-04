@@ -159,12 +159,77 @@ address, or a subnet overlapping another port's; and config Packet Tracer drops 
 reload, such as a VTY password under `security passwords min-length`. It reads the file
 only, so still test in Packet Tracer.
 
+It also compares what two devices say about the same thing and reports where they disagree:
+
+- switching: a switch link that is a trunk at one end and access at the other (or access at
+  both, in different VLANs); a native VLAN mismatch; a trunk's allowed list leaving out a VLAN
+  used on both sides of it (only where that trunk is the one path between them); a host's
+  access VLAN that isn't its gateway's dot1Q tag or SVI; a router's dot1Q sub-interfaces on
+  an access port; a VTP client's VLAN missing from its server's database, or a transparent
+  switch's from its own; VTP domain or password differing across a trunk between servers and
+  clients; a dot1Q tag no switch behind the router has; a shut sub-interface hosts use as their
+  gateway, or one on a port with no cable; a switch port cabled to a host and shut down; both
+  ends of a switch link `dynamic auto`, or a `nonegotiate` trunk facing a dynamic port; BPDU
+  guard on a port cabled to a switch; port security whose secure MACs leave no room for the
+  host on the cable; `vtp mode` in the config text differing from the mode saved in the file.
+- hosts: a host whose network (address and mask) isn't its gateway interface's, or whose
+  access VLAN isn't the one its gateway's router port sits in.
+- routing, between routers that share a subnet: RIP, OSPF or EIGRP on that link at one end
+  only (a missing `network` line or a wrong wildcard); RIP version, OSPF area or EIGRP AS
+  mismatch; `passive-interface` towards a neighbour; OSPF hello or dead timers, authentication
+  type or keys that differ; an inbound ACL that doesn't permit the neighbour's routing packets.
+  Serial links with a different encapsulation at each end (HDLC when not set). An ACL on a host
+  LAN that permits ICMP echo but not echo-reply. On one router: a LAN with hosts that none
+  of its protocols advertise (no `network` line, no `redistribute connected`, no other router's
+  static route to it); redistribution between RIP, OSPF and EIGRP in one direction only; routes
+  redistributed into RIP or EIGRP with no metric and no `default-metric`, or into RIP at 15
+  hops or more; `redistribute ospf N` with no process N; a static route whose next hop is in
+  none of the router's subnets, or that no device has, or a router that can only reach the
+  network back through this one.
+
+It then builds a model of the network from the config: layer 2 segments (trunks, DTP,
+allowed lists, VLAN databases, VTP), what DHCP hands each client (pools, exclusions,
+`ip helper-address`), and each router's routing table (connected, static with next hop or
+exit interface, RIP, OSPF with areas, ABRs and stub areas, EIGRP, redistribution with its
+metric and `subnets` rules, `default-information originate`). It traces a ping between every
+pair of hosts both ways and reports where one stops, once per cause: a router with no route
+(and, when another router has the route by a static route it doesn't share, which one), a
+static route to a segment with no router to take it, a next hop nobody has, a loop. A stop
+that a plain check already explains isn't reported again. Where the file uses something the
+model doesn't follow (BGP, NAT, tunnels, virtual links, an EtherSwitch module, a home router)
+it says nothing about the paths through it. DHCP: a pool whose network no interface is in, a
+`default-router` outside the pool or that no device has, exclusions that leave nothing to
+lease, clients on a segment with no pool or relay, a relay to a router with no pool, a static
+host inside a pool. EtherChannel: LACP against PAgP, `on` against negotiation, passive/passive,
+auto/auto, a member left out on one side, a member that differs from its Port-channel. Layer 3
+switches: no `ip routing` while hosts use its SVIs as gateways, `ip address` on a switchport,
+a routed port facing a trunk. Switches: an `ip default-gateway` outside the management subnet
+or that no device has, a switch between two users of a VLAN that doesn't have it. OSPF: a
+stub flag on one side of a link, area 0 in pieces. EIGRP: K-values that differ.
+
+Faults a troubleshooting lab stacks on one link are each reported, whether or not the link
+works yet: a copper cable of the wrong kind (the kind `connect()` picks, each seen coming up
+in Packet Tracer; gigabit at both ends is left alone), a router port with no address facing
+an addressed router port or hosts, a router link or host LAN its router's routing statements
+leave out (shut or misaddressed too), RIP versions that differ across a cable, a host with no
+gateway on a LAN with a router port, and a host in a VLAN no router serves.
+
+ACLs are read only for those two contradictions. An ACL that denies traffic on purpose (one
+subnet kept from another) is policy the file can't judge, and isn't reported. A shut port with
+no cable doesn't count for duplicate addresses or as a gateway.
+
+Each message says what the file holds ("SW1.Fa0/1 (native 1) ... SW0.Fa0/1 (native 99)"), not
+what Packet Tracer will do about it.
+
 `pktlib.audit(net, hardening=True)` (`pktlib audit --hardening lab.pkt`) adds security
 settings a marker checks that the network runs fine without: a trunk port still carrying a
 `switchport access vlan`, any trunk port (shut down or not) without `switchport nonegotiate`,
 and VTY lines on a device with an RSA key that don't say `transport input ssh`. These came
 from a marked lab, not from Packet Tracer: they cost marks in a file whose pings and SSH
-login all worked.
+login all worked. It also lists `router rip` with `version 2` and no `no auto-summary` on a
+router with a subnetted network: auto-summary only breaks routing when a major network is
+split by another one, which the audit doesn't try to judge, but labs ask for it to be off.
+With every network a whole class A, B or C network it changes nothing, and isn't listed.
 
 Also: `net.duplicate_macs()`, `net.duplicate_link_locals()`,
 `pktlib.refused(lines, model=None)` (config Packet Tracer drops; give the model,

@@ -27,6 +27,9 @@ Check in Packet Tracer:
   - SALES1 `ping 192.168.10.12` (SALES2): same VLAN across the trunk
   - LAB2 `ping 192.168.30.11` (LAB1) fails: VLAN 30 isn't allowed on the
     SW1 to SW2 trunk
+
+`pktlib audit vlans_trunks.pkt` reports that on purpose: VLAN 30 left off both ends
+of the trunk while LAB1 and LAB2 use it on either side, and nothing else.
 """
 
 import pktlib

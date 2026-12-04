@@ -10,7 +10,10 @@ subnets, cabled ports left shut down, serial DCE ends with no clock rate,
 routers with more than one network and no routing at all, shared OSPF
 router-ids, router ports given their subnet's network or broadcast address, a
 subnet that overlaps another port's on the same router, or a VTY password under
-`security passwords min-length`.
+`security passwords min-length`; and, from `_netlogic`, config two devices disagree on
+(trunk against access, native VLAN, allowed VLANs, VTP, a host's VLAN or mask against its
+gateway, network statements, RIP version, OSPF area, passive-interface, redistribution,
+static next hops).
 A clean audit doesn't prove a ping works: still test in Packet Tracer.
 
 `audit(net, hardening=True)` (`pktlib audit --hardening`) also lists security settings a
@@ -18,7 +21,10 @@ marker looks for that the network runs fine without: a trunk port still carrying
 `switchport access vlan`, a trunk port (shut down or not) without `switchport nonegotiate`,
 and VTY lines on a device with an RSA key that don't say `transport input ssh`. These are
 marking points, not Packet Tracer behaviour: LAN Cybersecurity Assignment 2 (ATU, marked
-1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked.
+1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked. RIP version 2
+with auto-summary on is listed there too: it only breaks routing with discontiguous networks,
+which the audit doesn't judge, but labs ask for `no auto-summary`; it's listed only when the
+router has a subnetted network for it to summarise.
 """
 
 from __future__ import annotations
@@ -27,8 +33,11 @@ import ipaddress
 from collections import defaultdict
 from collections.abc import Iterable
 
+from ._errors import PktError
 from ._iosconfig import blocks, refused
-from ._model import Device, Network
+from ._model import Device, Link, Network
+from ._netlogic import SWITCHES
+from ._netlogic import check as _network_logic
 
 GIGABIT_ONLY = {"PT-REPEATER-NM-1CGE": "PT-REPEATER-NM-1CFE"}  # card -> the FastEthernet one to use
 
@@ -64,6 +73,18 @@ def _says(lines: Iterable[str], *want: str) -> bool:
     return False
 
 
+def _ends(link: Link) -> list[tuple[str, str]]:
+    try:
+        return [(d, p) for d, p in link.ends if d != "?"]
+    except PktError:
+        return []
+
+
+def _classful_len(ip: ipaddress.IPv4Address) -> int:
+    first = int(ip) >> 24
+    return 8 if first < 128 else 16 if first < 192 else 24
+
+
 def hardening(net: Network) -> list[Problem]:
     """Security settings a marker checks that the network works without (see the module doc)."""
     problems: list[Problem] = []
@@ -94,6 +115,22 @@ def hardening(net: Network) -> list[Problem]:
                 problems.append(
                     Problem(f"{d.name}.{name} is a trunk without `switchport nonegotiate`, so DTP is on{shut}", d.name)
                 )
+        # auto-summary changes nothing when every network on the router is a whole class A, B
+        # or C network; with one subnetted it summarises, which breaks discontiguous networks
+        # (not judged here), and labs ask for `no auto-summary` with version 2
+        subnetted = [
+            n
+            for n, (addr, _up) in d.interfaces.items()
+            if (i := _iface(addr)) is not None and i.network.prefixlen > _classful_len(i.ip)
+        ]
+        for header, body in blocks(d.running_config):
+            v2 = any(ln.split() == ["version", "2"] for ln in body)
+            if header == "router rip" and v2 and subnetted and not _says(body, "no", "auto-summary"):
+                text = (
+                    f"{d.name}: `router rip` runs version 2 with auto-summary on (no `no auto-summary`), "
+                    f"and {d.name}.{subnetted[0]} is a subnet that it summarises"
+                )
+                problems.append(Problem(text, d.name))
         if d.rsa_key is not None:
             for header, body in blocks(d.running_config):
                 if header.startswith("line vty") and not _says(body, "transport", "input", "ssh"):
@@ -124,14 +161,16 @@ def _audit(net: Network) -> list[Problem]:
             gateways.add(lan)
         if d.has_ios:  # every interface in the config, sub-interfaces and SVIs included
             earlier: list[tuple[str, ipaddress.IPv4Network]] = []
-            for name, (addr, _up) in d.interfaces.items():
+            for name, (addr, up) in d.interfaces.items():
                 if addr:
                     try:
                         iface = ipaddress.IPv4Interface(addr)
                     except ValueError:
                         problems.append(Problem(f"{d.name}.{name}: {addr} isn't an IPv4 address and mask", d.name))
                         continue
-                    owners[str(iface.ip)].append((d.name, name))
+                    # a shut port with no cable never uses its address, so it clashes with nothing
+                    if up or name not in d.ports or net.link_at(d, name) is not None:
+                        owners[str(iface.ip)].append((d.name, name))
                     router_ifaces.append((d, name, iface))
                     # Packet Tracer 8.2 drops either silently when it loads the file and the
                     # port ends up with no address (checks 6 and 25, 27 Oct 2026)
@@ -236,10 +275,17 @@ def _audit(net: Network) -> list[Problem]:
                 problems.append(Problem(f"{d.name}'s gateway {d.gateway} is outside {host.network}", d.name))
 
     for link in net.links:
-        pa, pb = link.ports
+        try:
+            pa, pb = link.ports
+        except PktError as e:  # a cable naming a port or device the file doesn't have
+            problems.append(Problem(f"A cable can't be followed: {e}", *(d for d, _p in _ends(link))))
+            continue
         (a, ap), (b, bp) = link.ends
-        for p in (pa, pb):
-            if p.device.has_ios and p.device.kind == "Router" and not p.up:
+        for p, other in ((pa, pb), (pb, pa)):
+            # switch ports only where they face a host: a shut switch-to-switch link can be
+            # a lab's way of breaking a loop
+            facing_host = p.device.kind in SWITCHES and not other.device.has_ios
+            if p.device.has_ios and (p.device.kind == "Router" or facing_host) and not p.up:
                 problems.append(Problem(f"{p.device.name}.{p.name} is cabled but shut down", p.device.name))
         ia, ib = _iface(pa.address), _iface(pb.address)
         if ia is not None and ib is not None:
@@ -275,6 +321,8 @@ def _audit(net: Network) -> list[Problem]:
             problems.append(
                 Problem(f"{d.name} has {len(nets)} networks but no routing protocol or static route", d.name)
             )
+    so_far = [(str(p), p.devices) for p in problems]
+    problems += [Problem(text, *devices) for text, devices in _network_logic(net, so_far)]
     return problems
 
 

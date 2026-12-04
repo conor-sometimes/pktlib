@@ -189,3 +189,996 @@ def test_cli_audit_hardening(tmp_path, net):
         [sys.executable, "-m", "pktlib", "audit", "--hardening", str(f)], capture_output=True, text=True
     )
     assert run.returncode == 1 and "without `switchport nonegotiate`" in run.stdout
+
+
+# ---- network logic: two pieces of config that disagree (pktlib._netlogic) ----
+# Each test starts from a working network and breaks one thing. The two base networks
+# mirror the routing and the switching labs a first-year module sets: RIP v2 on a chain of
+# routers with an OSPF area hung off one of them and mutual redistribution there, and a
+# router on a stick with a VTP server, two VTP clients and native VLAN 99.
+
+
+def edit(dev, old, new=None, within=None):
+    """Replace (or with new=None, drop) the first config line that is exactly `old`,
+    in the block headed `within` if given. Straight into the config, as a hand edit would."""
+    lines = list(dev.running_config)
+    start = 0 if within is None else lines.index(within)
+    i = lines.index(old, start)
+    lines[i : i + 1] = [] if new is None else [new]
+    dev.running_config = lines
+
+
+def routing_net():
+    """PC0-R1=R2=R3=R4-PC1 over serial, RIP v2; R3-R5 Ethernet and R5-PC2 in OSPF area 10;
+    R3 redistributes both ways."""
+    net = pktlib.new(seed=7)
+    r = {n: net.router(f"R{n}", "1841+WIC-2T") for n in range(1, 6)}
+    for a, b, subnet in ((1, 2, 12), (2, 3, 23), (3, 4, 34)):
+        pa, pb = r[a]["s0/0/0" if a == 1 else "s0/0/1"], r[b]["s0/0/0"]
+        pa.connect(pb)
+        pa.address, pb.address = f"10.0.{subnet}.1/24", f"10.0.{subnet}.2/24"
+        r[a].config([f"interface {pa.name}", " clock rate 64000"])
+    r[3]["fa0/0"].connect(r[5]["fa0/0"])
+    r[3]["fa0/0"].address, r[5]["fa0/0"].address = "10.0.35.1/24", "10.0.35.2/24"
+    for n, router, lan in ((0, 1, 1), (1, 4, 4), (2, 5, 5)):
+        rp = r[router]["fa0/1" if router == 5 else "fa0/0"]
+        net.pc(f"PC{n}", ip=f"192.168.{lan}.10/24", gateway=f"192.168.{lan}.1")["fa0"].connect(rp)
+        rp.address = f"192.168.{lan}.1/24"
+    rip = {1: ["10.0.0.0", "192.168.1.0"], 2: ["10.0.0.0"], 3: ["10.0.0.0"], 4: ["10.0.0.0", "192.168.4.0"]}
+    for n, nets in rip.items():
+        r[n].config(["router rip", " version 2", *(f" network {x}" for x in nets), " no auto-summary"])
+    # R3's RIP network 10.0.0.0 covers 10.0.35.0 too (classful), so R3-R5 is RIP-only on
+    # R3's side; R5 doesn't run RIP, so there's nothing to disagree with
+    r[3].config(
+        ["router ospf 1", " redistribute rip subnets", " network 10.0.35.0 0.0.0.255 area 10"]
+        + ["router rip", " redistribute ospf 1 metric 1"]
+    )
+    r[5].config(["router ospf 1", " network 10.0.35.0 0.0.0.255 area 10", " network 192.168.5.0 0.0.0.255 area 10"])
+    return net
+
+
+def switching_net():
+    """R1 on a stick to SW0 (VTP server, domain LAB), SW0 trunks to clients SW1 and SW2, native
+    VLAN 99 everywhere; PC1 in VLAN 10 on SW1, PC2 in VLAN 20 on SW2."""
+    net = pktlib.new(seed=8)
+    r1 = net.router("R1", "2911")
+    sw = [net.switch(f"SW{n}") for n in range(3)]
+    r1["g0/1"].connect(sw[0]["g0/1"])
+    sw[0]["fa0/1"].connect(sw[1]["fa0/1"])
+    sw[0]["fa0/2"].connect(sw[2]["fa0/1"])
+    for vid, name in ((10, "SALES"), (20, "TECH"), (99, "NATIVE")):
+        sw[0].add_vlan(vid, name)
+    trunk = [" switchport mode trunk", " switchport trunk native vlan 99"]
+    sw[0].config(["vtp mode server", "vtp domain LAB", "vtp password pw"])
+    for port in ("g0/1", "fa0/1", "fa0/2"):
+        sw[0].config([f"interface {port}", *trunk])
+    for n, vid in ((1, 10), (2, 20)):
+        sw[n].config(["vtp mode client", "vtp domain LAB", "vtp password pw", "interface fa0/1", *trunk])
+        sw[n].config(["interface fa0/2", " switchport mode access", f" switchport access vlan {vid}"])
+        pc = net.pc(f"PC{n}", ip=f"192.168.{vid}.10/24", gateway=f"192.168.{vid}.1")
+        pc["fa0"].connect(sw[n]["fa0/2"])
+    r1.config(["interface g0/1", " no shutdown"])
+    for vid in (10, 20):
+        r1.config(
+            [f"interface g0/1.{vid}", f" encapsulation dot1Q {vid}", f" ip address 192.168.{vid}.1 255.255.255.0"]
+        )
+    return net
+
+
+def found(net, text):
+    """The audit's lines containing `text`."""
+    return [p for p in audit(net) if text in p]
+
+
+def test_the_base_networks_audit_clean():
+    assert audit(routing_net()) == []
+    assert audit(switching_net()) == []
+
+
+def test_a_network_statement_missing_on_one_side_of_a_link():
+    net = routing_net()
+    edit(net.device("R1"), " network 10.0.0.0")
+    (p,) = found(net, "network statements don't cover")
+    assert p == (
+        "R1 and R2 both run RIP and share 10.0.12.0/24, but R1's RIP network statements don't cover "
+        "R1.Serial0/0/0 (10.0.12.1)"
+    )
+    assert p.devices == ("R1", "R2")
+    assert found(net, "R1.FastEthernet0/0 (192.168.1.0/24, with PC0) isn't in") == []  # still in `network 192.168.1.0`
+
+
+def test_an_ospf_wildcard_that_misses_the_link():
+    net = routing_net()
+    edit(net.device("R5"), " network 10.0.35.0 0.0.0.255 area 10", " network 10.0.35.0 0.0.0.0 area 10")
+    assert found(net, "R5 and R3 both run OSPF and share 10.0.35.0/24, but R5's OSPF network statements")
+
+
+def test_rip_version_mismatch():
+    net = routing_net()
+    edit(net.device("R4"), " version 2")
+    assert found(net, "RIP version mismatch on R3.Serial0/0/1 and R4.Serial0/0/0 (10.0.34.0/24): R3 runs version 2")
+
+
+def test_passive_interface_towards_a_neighbour():
+    net = routing_net()
+    net.device("R1").config(["router rip", " passive-interface s0/0/0"])
+    assert found(net, "R1.Serial0/0/0 is a passive-interface under `router rip`, but R2 runs RIP")
+    # towards the LAN it's good practice, not a fault
+    net = routing_net()
+    net.device("R1").config(["router rip", " passive-interface fa0/0"])
+    assert audit(net) == []
+    # `passive-interface default` with the link taken back out is fine too
+    net.device("R1").config(["router rip", " passive-interface default", " no passive-interface s0/0/0"])
+    assert audit(net) == []
+
+
+def test_ospf_area_mismatch():
+    net = routing_net()
+    edit(net.device("R5"), " network 10.0.35.0 0.0.0.255 area 10", " network 10.0.35.0 0.0.0.255 area 0")
+    (p,) = found(net, "area mismatch")
+    assert p == (
+        "OSPF area mismatch on R3.FastEthernet0/0 and R5.FastEthernet0/0 (10.0.35.0/24): "
+        "R3 has it in area 10, R5 in area 0"
+    )
+    # area 0.0.0.10 is area 10
+    edit(net.device("R5"), " network 10.0.35.0 0.0.0.255 area 0", " network 10.0.35.0 0.0.0.255 area 0.0.0.10")
+    assert audit(net) == []
+
+
+def test_eigrp_as_mismatch():
+    net = pktlib.new(seed=9)
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.1.1.1/30", "10.1.1.2/30"
+    a.config(["router eigrp 10", " network 10.1.1.0 0.0.0.3"])
+    b.config(["router eigrp 20", " network 10.1.1.0 0.0.0.3"])
+    assert found(net, "EIGRP AS mismatch on A.GigabitEthernet0/0 and B.GigabitEthernet0/0 (10.1.1.0/30)")
+
+
+def test_a_lan_with_hosts_nothing_advertises():
+    net = routing_net()
+    edit(net.device("R5"), " network 192.168.5.0 0.0.0.255 area 10")
+    (p,) = audit(net)
+    assert p == (
+        "R5.FastEthernet0/1 (192.168.5.0/24, with PC2) isn't in any of R5's OSPF network statements, "
+        "so R5 doesn't advertise it"
+    )
+    # `redistribute connected` covers it, and so does another router's static route
+    net.device("R5").config(["router ospf 1", " redistribute connected subnets"])
+    assert audit(net) == []
+    net = routing_net()
+    edit(net.device("R5"), " network 192.168.5.0 0.0.0.255 area 10")
+    net.device("R3").config(["ip route 192.168.5.0 255.255.255.0 10.0.35.2"])
+    # the LAN check is satisfied, but the RIP side only hears of it once R3 passes it on
+    assert all("doesn't put that route into RIP (no `redistribute static`" in p for p in audit(net))
+    net.device("R3").config(["router rip", " redistribute static metric 1"])
+    assert audit(net) == []
+
+
+def test_redistribution_in_one_direction_only():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute rip subnets")
+    assert found(
+        net, "R3 redistributes OSPF into RIP but not RIP into OSPF (no `redistribute rip` under `router ospf 1`)"
+    )
+
+
+def test_redistribute_into_rip_with_no_metric():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute ospf 1 metric 1", " redistribute ospf 1")
+    assert found(net, "R3: `redistribute ospf 1` under `router rip` has no metric, and no default-metric is set")
+    net.device("R3").config(["router rip", " default-metric 2"])
+    assert audit(net) == []
+
+
+def test_static_route_next_hop_off_every_subnet():
+    net = routing_net()
+    net.device("R1").config(["ip route 0.0.0.0 0.0.0.0 10.9.9.9"])
+    assert found(net, "R1: `ip route 0.0.0.0 0.0.0.0 10.9.9.9`: next hop 10.9.9.9 isn't in any of R1's subnets")
+    net = routing_net()
+    net.device("R1").config(["ip route 0.0.0.0 0.0.0.0 10.0.12.2", "ip route 10.5.0.0 255.255.0.0 Serial0/0/0"])
+    assert audit(net) == []
+
+
+def test_rip_auto_summary_is_a_hardening_point():
+    """Auto-summary only breaks routing with discontiguous networks, which the base network
+    doesn't have, so it's not in the plain audit; labs ask for `no auto-summary` with v2."""
+    net = routing_net()
+    edit(net.device("R2"), " no auto-summary")
+    assert audit(net) == []
+    assert audit(net, hardening=True) == [
+        "R2: `router rip` runs version 2 with auto-summary on (no `no auto-summary`), "
+        "and R2.Serial0/0/0 is a subnet that it summarises"
+    ]
+
+
+def test_rip_auto_summary_with_only_whole_classful_networks_is_quiet(net):
+    """Every network a /24 of a class C: auto-summary summarises each to itself."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "200.1.1.1/24", "200.1.1.2/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 200.1.1.0"])
+    assert audit(net, hardening=True) == []
+
+
+def test_trunk_on_one_end_access_on_the_other():
+    net = switching_net()
+    edit(net.device("SW2"), " switchport mode trunk", " switchport mode access")
+    (p,) = found(net, "is a trunk but")
+    assert (
+        p == "SW0.FastEthernet0/2 is a trunk but SW2.FastEthernet0/1, at the other end of its cable, is an access port"
+    )
+    assert p.devices == ("SW0", "SW2")
+
+
+def test_switch_link_with_access_ports_in_different_vlans(net):
+    a, b = net.switch("A"), net.switch("B")
+    a["fa0/1"].connect(b["fa0/1"])
+    a.config(["interface fa0/1", " switchport mode access", " switchport access vlan 10"])
+    b.config(["interface fa0/1", " switchport mode access", " switchport access vlan 20"])
+    assert found(net, "A.FastEthernet0/1 (access, VLAN 10) and B.FastEthernet0/1 (access, VLAN 20) are cabled")
+
+
+def test_native_vlan_mismatch():
+    net = switching_net()
+    edit(net.device("SW1"), " switchport trunk native vlan 99")
+    assert found(
+        net, "Native VLAN mismatch on the trunk SW0.FastEthernet0/1 (native 99) to SW1.FastEthernet0/1 (native 1)"
+    )
+
+
+def test_native_vlan_mismatch_with_the_router():
+    net = switching_net()
+    net.device("R1").config(["interface g0/1.10", " encapsulation dot1Q 10 native"])
+    assert found(net, "Native VLAN mismatch on R1.GigabitEthernet0/1 (`encapsulation dot1Q 10 native`)")
+
+
+def test_router_on_a_stick_to_an_access_port():
+    net = switching_net()
+    edit(net.device("SW0"), " switchport mode trunk", " switchport mode access", "interface GigabitEthernet0/1")
+    assert found(net, "R1.GigabitEthernet0/1 has dot1Q sub-interfaces (VLAN 10, 20) but SW0.GigabitEthernet0/1 is")
+
+
+def test_allowed_list_leaving_out_a_vlan_used_beyond_it():
+    net = switching_net()
+    net.device("SW0").config(["interface fa0/2", " switchport trunk allowed vlan 1,10,99"])
+    (p,) = audit(net)
+    assert p == (
+        "SW0.FastEthernet0/2 (`switchport trunk allowed vlan 1,10,99`) leaves out VLAN 20, which is used on "
+        "both sides of its cable to SW2.FastEthernet0/1: R1.GigabitEthernet0/1.20, SW2.FastEthernet0/2"
+    )
+    # `add` puts it back
+    net.device("SW0").config(["interface fa0/2", " switchport trunk allowed vlan add 20"])
+    assert audit(net) == []
+
+
+def test_allowed_list_on_a_redundant_link_is_left_alone():
+    """With a second path between the two sides, pruning a VLAN off one link is a design choice."""
+    net = switching_net()
+    sw1, sw2 = net.device("SW1"), net.device("SW2")
+    sw1["fa0/3"].connect(sw2["fa0/3"])
+    for s in (sw1, sw2):
+        s.config(["interface fa0/3", " switchport mode trunk", " switchport trunk native vlan 99"])
+    net.device("SW0").config(["interface fa0/2", " switchport trunk allowed vlan 1,10,99"])
+    assert audit(net) == []
+
+
+def test_access_vlan_differs_from_the_gateway_vlan():
+    net = switching_net()
+    net.device("SW2").config(["interface fa0/2", " switchport access vlan 10"])
+    (p,) = audit(net)
+    assert p == (
+        "PC2 is on SW2.FastEthernet0/2 in VLAN 10, but its gateway 192.168.20.1 (R1.GigabitEthernet0/1.20) "
+        "is in VLAN 20"
+    )
+    assert p.devices == ("PC2", "SW2", "R1")
+
+
+def test_a_vtp_client_vlan_missing_from_the_server():
+    net = switching_net()
+    net.device("SW0").remove_vlan(20)
+    assert found(net, "SW2.FastEthernet0/2 is in VLAN 20, which isn't in the VLAN database of SW0, the VTP server")
+    assert found(net, "R1.GigabitEthernet0/1.20 tags VLAN 20, which isn't in the VLAN database of any switch")
+
+
+def test_a_transparent_switch_needs_its_own_vlans():
+    net = switching_net()
+    sw2 = net.device("SW2")
+    sw2.config(["vtp mode transparent"])
+    assert audit(net) == []  # transparent is fine in itself
+    # config() would create VLAN 40, as IOS does; a file can still arrive without it
+    edit(sw2, "interface FastEthernet0/3", "interface FastEthernet0/3\n switchport access vlan 40")
+    sw2.running_config = "\n".join(sw2.running_config).split("\n")
+    net.pc("PC3", ip="192.168.20.11/24", gateway="192.168.20.1")["fa0"].connect(sw2["fa0/3"])
+    assert found(
+        net, "SW2.FastEthernet0/3 is in VLAN 40, which isn't in SW2's own VLAN database (it's VTP transparent)"
+    )
+
+
+def test_vtp_domain_and_password_mismatch():
+    net = switching_net()
+    net.device("SW1").config(["vtp domain lab"])
+    assert found(
+        net, "VTP domain mismatch across the trunk SW0.FastEthernet0/1 to SW1.FastEthernet0/1: SW0 is in 'LAB'"
+    )
+    net = switching_net()
+    net.device("SW2").config(["vtp password secret"])
+    assert found(net, "VTP password mismatch across the trunk SW0.FastEthernet0/2 to SW2.FastEthernet0/1")
+
+
+def test_a_switch_with_no_vtp_domain_is_not_a_mismatch(net):
+    """A switch with no domain takes the first one it hears, so '' against 'LAB' says nothing."""
+    a, b = net.switch("A"), net.switch("B")
+    a["fa0/1"].connect(b["fa0/1"])
+    a.config(["vtp domain LAB", "vtp password pw", "interface fa0/1", " switchport mode trunk"])
+    b.config(["interface fa0/1", " switchport mode trunk"])
+    assert audit(net) == []
+
+
+def test_a_dot1q_tag_no_switch_has():
+    net = switching_net()
+    edit(net.device("R1"), " encapsulation dot1Q 20", " encapsulation dot1Q 30")
+    assert found(net, "R1.GigabitEthernet0/1.20 tags VLAN 30, which isn't in the VLAN database of any switch behind")
+    assert found(net, "PC2 is on SW2.FastEthernet0/2 in VLAN 20, but its gateway 192.168.20.1")
+
+
+def test_a_shut_sub_interface_used_as_a_gateway():
+    net = switching_net()
+    net.device("R1").config(["interface g0/1.10", " shutdown"])
+    (p,) = audit(net)
+    assert p == "R1.GigabitEthernet0/1.10 is shut down, and PC1 uses it (192.168.10.1) as its gateway"
+
+
+def test_a_switch_port_to_a_host_shut_down():
+    """Until Dec 2026 only router ports were checked; a switch-to-switch port can be shut on
+    purpose (a loop broken by hand), so switch ports count only where a host is on the cable."""
+    net = switching_net()
+    net.device("SW1").config(["interface fa0/2", " shutdown"])
+    assert audit(net) == ["SW1.FastEthernet0/2 is cabled but shut down"]
+    net = switching_net()
+    sw1, sw2 = net.device("SW1"), net.device("SW2")
+    sw1["fa0/3"].connect(sw2["fa0/3"])
+    sw1.config(["interface fa0/3", " shutdown"])
+    assert audit(net) == []
+
+
+def test_a_host_mask_that_differs_from_its_gateway():
+    net = routing_net()
+    net.device("PC0").set_ip("192.168.1.10/16", "192.168.1.1")
+    assert (
+        "PC0.FastEthernet0 is 192.168.1.10/16 (192.168.0.0/16) but its gateway R1.FastEthernet0/0 "
+        "is 192.168.1.1/24 (192.168.1.0/24)"
+    ) in audit(net)
+
+
+def test_a_gateway_on_a_secondary_address_is_in_its_own_subnet():
+    """Found by stress/routing/rt06: a PC on a router's secondary subnet was compared
+    with the primary one."""
+    net = routing_net()
+    net.device("R1").config(["interface fa0/0", " ip address 172.16.1.1 255.255.255.0 secondary"])
+    net.device("PC0").set_ip("172.16.1.10/24", "172.16.1.1")
+    assert found(net, "but its gateway") == []
+
+
+def test_routers_sharing_a_lan_through_a_switch():
+    """Neighbours are found by shared subnet, so a switch between them makes no difference."""
+    net = pktlib.new(seed=10)
+    sw = net.switch("SW")
+    rs = [net.router(f"R{n}", "2911") for n in (1, 2)]
+    for n, r in enumerate(rs, 1):
+        r["g0/0"].connect(sw[f"fa0/{n}"])
+        r["g0/0"].address = f"10.0.0.{n}/24"
+        r["g0/1"].address = f"10.{n}.0.1/24"
+        r.config(["router ospf 1", " network 10.0.0.0 0.0.0.255 area 0", f" network 10.{n}.0.0 0.0.0.255 area 0"])
+    assert audit(net) == []
+    edit(rs[1], " network 10.0.0.0 0.0.0.255 area 0", " network 10.0.0.0 0.0.0.255 area 1")
+    assert found(net, "OSPF area mismatch on R1.GigabitEthernet0/0 and R2.GigabitEthernet0/0 (10.0.0.0/24)")
+
+
+# ---- the harder faults (a second round: DTP, port security, ACLs, OSPF timers and keys, ...)
+
+
+def test_port_mode_reads_two_word_modes(net):
+    sw = net.switch("S")
+    sw.config(["interface fa0/1", " switchport mode dynamic auto", "interface fa0/2", " sw mode dyn desirable"])
+    sw.config(["interface fa0/3", " switchport mode trunk"])
+    assert [sw[p].mode for p in ("fa0/1", "fa0/2", "fa0/3", "fa0/4")] == [
+        "dynamic auto",
+        "dyn desirable",
+        "trunk",
+        None,
+    ]
+
+
+def test_dtp_auto_on_both_ends():
+    net = switching_net()
+    for d, port in (("SW0", "FastEthernet0/1"), ("SW1", "FastEthernet0/1")):
+        edit(net.device(d), " switchport mode trunk", " switchport mode dynamic auto", f"interface {port}")
+    assert found(net, "SW0.FastEthernet0/1 and SW1.FastEthernet0/1 are both `switchport mode dynamic auto`")
+
+
+def test_nonegotiate_trunk_facing_a_dynamic_port():
+    net = switching_net()
+    net.device("SW0").config(["interface fa0/2", " switchport nonegotiate"])
+    assert audit(net) == []  # facing a trunk it's good practice
+    edit(net.device("SW2"), " switchport mode trunk", " switchport mode dynamic desirable", "interface FastEthernet0/1")
+    assert found(net, "SW0.FastEthernet0/2 is a trunk with `switchport nonegotiate` (no DTP), but SW2.FastEthernet0/1")
+
+
+def test_bpdu_guard_towards_a_switch_but_not_a_host():
+    net = switching_net()
+    net.device("SW1").config(["interface fa0/2", " spanning-tree portfast", " spanning-tree bpduguard enable"])
+    assert audit(net) == []
+    net.device("SW1").config(["interface fa0/1", " spanning-tree bpduguard enable"])
+    assert found(net, "SW1.FastEthernet0/1 has `spanning-tree bpduguard enable` but is cabled to SW0.FastEthernet0/1")
+
+
+def test_port_security_for_a_mac_that_isnt_the_host():
+    net = switching_net()
+    sw1, mac = net.device("SW1"), net.device("PC1")["fa0"].mac
+    sw1.config(["interface fa0/2", " switchport port-security", f" switchport port-security mac-address sticky {mac}"])
+    assert audit(net) == []
+    edit(
+        sw1,
+        f" switchport port-security mac-address sticky {mac}",
+        " switchport port-security mac-address 0001.0002.0003",
+    )
+    assert found(net, "SW1.FastEthernet0/2 has port security for 0001.0002.0003 (maximum 1, violation shutdown)")
+    sw1.config(["interface fa0/2", " switchport port-security maximum 2"])  # room left for PC1
+    assert audit(net) == []
+
+
+def test_a_sub_interface_on_a_port_with_no_cable():
+    net = switching_net()
+    r1 = net.device("R1")
+    r1.config(["interface g0/0.30", " encapsulation dot1Q 30", " ip address 192.168.30.1 255.255.255.0"])
+    assert found(
+        net, "R1.GigabitEthernet0/0.30 (VLAN 30, 192.168.30.1/24) is on GigabitEthernet0/0, which has no cable"
+    )
+
+
+def test_vtp_mode_in_the_config_text_against_the_saved_mode():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    sw1.engine.find("VTP/MODE").text = "2"  # transparent, as Packet Tracer saves it
+    assert found(net, "SW1's config says `vtp mode client`, but the VTP mode saved for it")
+
+
+def test_router_port_and_its_hosts_in_different_access_vlans(net):
+    r, sw = net.router("R", "2911"), net.switch("SW")
+    r["g0/0"].connect(sw["fa0/1"])
+    r["g0/0"].address = "10.0.0.1/24"
+    net.pc("PC", ip="10.0.0.10/24", gateway="10.0.0.1")["fa0"].connect(sw["fa0/2"])
+    assert audit(net) == []
+    sw.config(["interface fa0/1", " switchport access vlan 28"])
+    assert found(net, "PC is on SW.FastEthernet0/2 in VLAN 1, but its gateway 10.0.0.1 (R.GigabitEthernet0/0, on")
+
+
+def test_serial_encapsulation_mismatch():
+    net = routing_net()
+    net.device("R4").config(["interface s0/0/0", " encapsulation ppp"])
+    assert found(net, "Serial encapsulation mismatch: R3.Serial0/0/1 is HDLC, R4.Serial0/0/0 is PPP")
+    net.device("R3").config(["interface s0/0/1", " encapsulation ppp"])
+    assert audit(net) == []
+
+
+def test_ospf_timer_mismatch():
+    net = routing_net()
+    net.device("R5").config(["interface fa0/0", " ip ospf hello-interval 5"])
+    assert found(
+        net, "OSPF timers differ on R3.FastEthernet0/0 and R5.FastEthernet0/0 (10.0.35.0/24): R3 hello 10 dead 40"
+    )
+    net.device("R3").config(["interface fa0/0", " ip ospf hello-interval 5"])
+    assert audit(net) == []
+
+
+def test_ospf_authentication_and_keys():
+    net = routing_net()
+    for name, key in (("R3", "ATU2026"), ("R5", "atu2026")):
+        net.device(name).config(
+            ["interface fa0/0", " ip ospf authentication message-digest", f" ip ospf message-digest-key 1 md5 {key}"]
+        )
+    assert found(net, "OSPF MD5 keys differ on R3.FastEthernet0/0 and R5.FastEthernet0/0")
+    edit(net.device("R5"), " ip ospf message-digest-key 1 md5 atu2026", " ip ospf message-digest-key 1 md5 ATU2026")
+    assert audit(net) == []
+    edit(net.device("R5"), " ip ospf authentication message-digest", None)
+    assert found(net, "OSPF authentication differs on R3.FastEthernet0/0 and R5.FastEthernet0/0")
+
+
+def test_redistribute_from_a_process_that_doesnt_exist():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute ospf 1 metric 1", " redistribute ospf 10 metric 1")
+    assert found(net, "R3: `redistribute ospf 10 metric 1` under `router rip`, but R3 has no `router ospf 10`")
+
+
+def test_rip_seed_metric_at_the_hop_limit():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute ospf 1 metric 1", " redistribute ospf 1 metric 15")
+    assert found(net, "starts those routes at 15 hops, and RIP counts 16 as unreachable")
+
+
+def test_static_route_to_a_next_hop_nobody_has():
+    net = routing_net()
+    net.device("R4").config(["ip route 192.168.5.0 255.255.255.128 192.168.4.254"])
+    assert found(
+        net, "R4: `ip route 192.168.5.0 255.255.255.128 192.168.4.254`: no device in the file has the next hop"
+    )
+
+
+def test_static_route_pointing_back():
+    net = routing_net()
+    net.device("R2").config(["ip route 192.168.4.0 255.255.255.0 10.0.12.1"])
+    assert found(net, "sends 192.168.4.0/24 to R1, which can only reach it back through R2 (it's on R4)")
+    net = routing_net()
+    net.device("R2").config(["ip route 192.168.4.0 255.255.255.0 10.0.23.2"])  # the right way
+    assert audit(net) == []
+
+
+def test_an_inbound_acl_that_drops_the_neighbours_routing_updates():
+    net = routing_net()
+    net.device("R3").config(
+        ["access-list 101 permit ip host 10.0.23.1 host 10.0.23.2", "access-list 101 permit icmp any any"]
+        + ["interface s0/0/0", " ip access-group 101 in"]
+    )
+    assert found(net, "R3.Serial0/0/0 has `ip access-group 101 in`, and ACL 101 doesn't permit RIP from R2")
+    net.device("R3").config(["access-list 101 permit udp any any eq rip"])
+    assert audit(net) == []
+
+
+def test_an_acl_that_passes_echo_but_not_echo_reply():
+    net = switching_net()
+    net.device("R1").config(
+        ["ip access-list extended V20", " permit icmp 192.168.20.0 0.0.0.255 any echo"]
+        + ["interface g0/1.20", " ip access-group V20 in"]
+    )
+    assert found(net, "R1.GigabitEthernet0/1.20 has `ip access-group V20 in`, and ACL V20 permits ICMP echo but not")
+    net.device("R1").config(["ip access-list extended V20", " permit icmp 192.168.20.0 0.0.0.255 any echo-reply"])
+    assert audit(net) == []
+
+
+def test_an_acl_policy_is_not_a_contradiction():
+    """Denying one subnet's pings to another both ways may be the brief: nothing to flag."""
+    net = switching_net()
+    net.device("R1").config(
+        ["access-list 120 deny icmp 192.168.10.0 0.0.0.255 192.168.20.0 0.0.0.255"]
+        + ["access-list 120 permit ip any any", "interface g0/1.10", " ip access-group 120 in"]
+    )
+    assert audit(net) == []
+
+
+def test_red_herrings_stay_quiet():
+    """Things a troubleshooting lab plants to look wrong that aren't: labels, a PC port in
+    dynamic desirable, portfast and BPDU guard on a host port, `bandwidth` on a RIP link, an
+    allowed list that still carries what's needed, and a shut, uncabled port reusing an
+    address (it never uses it)."""
+    net = routing_net()
+    net.device("R2").config(["interface s0/0/0", " description DCE end - clock rate set here", " bandwidth 128"])
+    net.device("R1").config(["interface fa0/1", " ip address 192.168.4.1 255.255.255.0", " shutdown"])
+    assert audit(net) == []
+    net = switching_net()
+    sw = net.device("SW1")
+    sw.config(["interface fa0/2", " switchport mode dynamic desirable", " spanning-tree portfast"])
+    sw.config(["interface fa0/2", " spanning-tree bpduguard enable", " description uplink to SW9"])
+    net.device("SW0").config(["interface fa0/1", " switchport trunk allowed vlan 10,99"])
+    assert audit(net) == []
+
+
+# ---- third round: a model of the control plane, DHCP, EtherChannel, layer 3 switches.
+# The base is a small campus: R1 on a stick to DSW (DHCP for VLANs 10 and 20, static
+# printer in 30), LACP bundle DSW-ASW, OSPF area 0 R1-R2, area 1 R2-R3 with a server,
+# R2's default to an ISP with a web server, originated into OSPF.
+
+
+def campus_net():
+    net = pktlib.new(seed=11)
+    r1, r2, r3, isp = (net.router(n, "2911") for n in ("R1", "R2", "R3", "ISP"))
+    dsw, asw = net.switch("DSW"), net.switch("ASW")
+    for a, ap, b, bp, sub in (
+        (r1, "g0/1", r2, "g0/0", 12),
+        (r2, "g0/1", r3, "g0/0", 23),
+        (r2, "g0/2", isp, "g0/0", 99),
+    ):
+        a[ap].connect(b[bp])
+        a[ap].address, b[bp].address = f"10.0.{sub}.1/30", f"10.0.{sub}.2/30"
+    r3["g0/1"].address, isp["g0/1"].address = "10.30.0.1/24", "198.51.100.1/24"
+    net.server("FILES", ip="10.30.0.10/24", gateway="10.30.0.1")["fa0"].connect(r3["g0/1"])
+    net.server("WEB", ip="198.51.100.10/24", gateway="198.51.100.1")["fa0"].connect(isp["g0/1"])
+    r1["g0/0"].connect(dsw["g0/1"])
+    for p in ("fa0/23", "fa0/24"):
+        dsw[p].connect(asw[p])
+    trunk = [" switchport mode trunk", " switchport trunk native vlan 99", " switchport trunk allowed vlan 10,20,30,99"]
+    for sw, mode in ((dsw, "active"), (asw, "passive")):
+        for v in (10, 20, 30, 99):
+            sw.add_vlan(v)
+        sw.config(["interface port-channel 1", *trunk])
+        sw.config(["interface range fa0/23 - 24", *trunk, f" channel-group 1 mode {mode}"])
+    dsw.config(["interface g0/1", *trunk])
+    r1.config(["interface g0/0", " no shutdown"])
+    for vid, net_ in ((10, "10.10.10"), (20, "10.10.20"), (30, "10.10.30"), (99, "10.10.99")):
+        native = " native" if vid == 99 else ""
+        r1.config(
+            [f"interface g0/0.{vid}", f" encapsulation dot1Q {vid}{native}", f" ip address {net_}.1 255.255.255.0"]
+        )
+    r1.config(["ip dhcp excluded-address 10.10.10.1 10.10.10.10", "ip dhcp excluded-address 10.10.20.1 10.10.20.10"])
+    for name, net_ in (("STAFF", "10.10.10"), ("STUDENTS", "10.10.20")):
+        r1.config([f"ip dhcp pool {name}", f" network {net_}.0 255.255.255.0", f" default-router {net_}.1"])
+    for i, (sw, port, vid) in enumerate(((dsw, "fa0/1", 10), (asw, "fa0/1", 10), (asw, "fa0/2", 20)), 1):
+        sw.config([f"interface {port}", " switchport mode access", f" switchport access vlan {vid}"])
+        pc = net.pc(f"PC{i}")
+        pc.dhcp = True
+        pc["fa0"].connect(sw[port])
+    asw.config(["interface fa0/3", " switchport mode access", " switchport access vlan 30"])
+    net.pc("PRN", ip="10.10.30.10/24", gateway="10.10.30.1")["fa0"].connect(asw["fa0/3"])
+    r1.config(["router ospf 1", " network 10.0.12.0 0.0.0.3 area 0", " network 10.10.0.0 0.0.255.255 area 10"])
+    r2.config(["router ospf 1", " network 10.0.12.0 0.0.0.3 area 0", " network 10.0.23.0 0.0.0.3 area 1"])
+    r2.config(["router ospf 1", " default-information originate", "ip route 0.0.0.0 0.0.0.0 10.0.99.2"])
+    r3.config(["router ospf 1", " network 10.0.23.0 0.0.0.3 area 1", " network 10.30.0.0 0.0.0.255 area 1"])
+    isp.config(["ip route 10.0.0.0 255.0.0.0 10.0.99.1"])
+    return net
+
+
+def test_the_campus_base_audits_clean():
+    assert audit(campus_net()) == []
+
+
+def test_a_default_route_not_given_to_ospf():
+    net = campus_net()
+    edit(net.device("R2"), " default-information originate")
+    found_ = audit(net)
+    assert sorted(p.split(" has no route")[0] for p in found_) == ["R1", "R3"]  # both of R2's neighbours
+    p = next(p for p in found_ if p.startswith("R1"))
+    assert p.startswith("R1 has no route to 198.51.100.0/24")
+    assert p.endswith(
+        "R2 reaches it by `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't put that route into OSPF "
+        "(no `default-information originate` under `router ospf 1`)"
+    )
+
+
+def test_a_route_back_that_misses_the_lans():
+    net = campus_net()
+    edit(net.device("ISP"), "ip route 10.0.0.0 255.0.0.0 10.0.99.1", "ip route 10.0.0.0 255.255.0.0 10.0.99.1")
+    found_ = audit(net)
+    assert any(
+        p.startswith("ISP has no route to 10.10.10.0/24")
+        and "its `ip route 10.0.0.0 255.255.0.0 10.0.99.1` doesn't cover" in p
+        for p in found_
+    ), found_
+
+
+def test_a_static_route_out_a_lan_with_no_router():
+    """Longest match still prefers OSPF's /24s here, but the route itself can't work."""
+    net = campus_net()
+    net.device("R3").config(["ip route 10.10.0.0 255.255.0.0 GigabitEthernet0/1"])
+    assert audit(net) == [
+        "R3: `ip route 10.10.0.0 255.255.0.0 GigabitEthernet0/1` sends 10.10.0.0/16 out GigabitEthernet0/1, "
+        "but no router is on that segment (10.30.0.0/24, with FILES) to take it"
+    ]
+
+
+def test_a_default_out_the_wrong_interface():
+    net = campus_net()
+    edit(net.device("R2"), "ip route 0.0.0.0 0.0.0.0 10.0.99.2", "ip route 0.0.0.0 0.0.0.0 GigabitEthernet0/1")
+    assert found(net, "R2: `ip route 0.0.0.0 0.0.0.0 GigabitEthernet0/1`: nothing on R2.GigabitEthernet0/1's segment")
+
+
+def test_ospf_stub_flag_on_one_side_and_a_backbone_in_pieces():
+    net = campus_net()
+    net.device("R3").config(["router ospf 1", " area 1 stub"])
+    assert found(net, "OSPF area 1 is normal on R2 but stub on R3")
+    net = campus_net()
+    edit(net.device("R3"), " network 10.30.0.0 0.0.0.255 area 1", " network 10.30.0.0 0.0.0.255 area 0")
+    assert found(net, "OSPF area 0 is in 2 pieces that no area 0 link joins: R1, R2 | R3")
+
+
+def test_a_stub_area_on_its_only_router_is_fine():
+    net = campus_net()
+    net.device("R1").config(["router ospf 1", " area 10 stub"])
+    assert audit(net) == []
+
+
+def test_nat_makes_private_networks_unreachable_on_purpose():
+    net = campus_net()
+    edit(net.device("ISP"), "ip route 10.0.0.0 255.0.0.0 10.0.99.1")
+    net.device("R2").config(
+        ["ip nat inside source list 1 interface g0/2 overload", "access-list 1 permit 10.0.0.0 0.255.255.255"]
+    )
+    assert not found(net, "ISP has no route")
+
+
+def test_dhcp_default_router_that_nobody_has_or_outside_the_pool():
+    net = campus_net()
+    edit(net.device("R1"), " default-router 10.10.20.1", " default-router 10.10.20.254")
+    assert found(net, "R1: DHCP pool STUDENTS has `default-router 10.10.20.254`, which no device has")
+    net = campus_net()
+    edit(net.device("R1"), " default-router 10.10.20.1", " default-router 10.10.30.1")
+    assert found(net, "R1: DHCP pool STUDENTS (10.10.20.0/24) has `default-router 10.10.30.1`, outside the pool's")
+
+
+def test_dhcp_exclusions_that_leave_nothing():
+    net = campus_net()
+    edit(
+        net.device("R1"),
+        "ip dhcp excluded-address 10.10.10.1 10.10.10.10",
+        "ip dhcp excluded-address 10.10.10.1 10.10.10.254",
+    )
+    assert found(net, "R1: `ip dhcp excluded-address` covers every address of DHCP pool STAFF")
+
+
+def test_dhcp_pool_for_a_network_no_interface_has():
+    net = campus_net()
+    edit(net.device("R1"), " network 10.10.20.0 255.255.255.0", " network 10.10.21.0 255.255.255.0")
+    (p,) = found(net, "has DHCP clients")
+    assert p.startswith("R1.GigabitEthernet0/0.20 (10.10.20.0/24) has DHCP clients (PC3 on ASW.FastEthernet0/2")
+    assert p.endswith("its pool STUDENTS is for 10.10.21.0/24, which none of its interfaces is in")
+
+
+def test_dhcp_client_in_a_vlan_with_no_pool():
+    net = campus_net()
+    net.device("ASW").config(["interface fa0/2", " switchport access vlan 30"])
+    assert found(
+        net, "R1.GigabitEthernet0/0.30 (10.10.30.0/24) has DHCP clients (PC3 on ASW.FastEthernet0/2 in VLAN 30)"
+    )
+
+
+def test_dhcp_relay_to_a_server_with_and_without_the_pool():
+    """A pool on R2 for VLAN 20, reached through `ip helper-address` on R1: fine. Point the
+    helper at R3, which has no pool, and the clients have nothing."""
+    net = campus_net()
+    r1, r2 = net.device("R1"), net.device("R2")
+    r1.running_config = [ln for ln in r1.running_config if "10.10.20" not in ln or "ip address" in ln]
+    r1.running_config = [ln for ln in r1.running_config if ln not in ("ip dhcp pool STUDENTS",)]
+    r2.config(["ip dhcp pool STUDENTS", " network 10.10.20.0 255.255.255.0", " default-router 10.10.20.1"])
+    r1.config(["interface g0/0.20", " ip helper-address 10.0.12.2"])
+    assert audit(net) == []
+    edit(r1, " ip helper-address 10.0.12.2", " ip helper-address 10.0.23.2")
+    assert found(net, "ip helper-address 10.0.23.2` points at R3, which has no pool for it")
+
+
+def test_a_static_host_inside_a_pool():
+    net = campus_net()
+    pc = net.device("PC1")
+    pc.dhcp = False
+    pc.set_ip("10.10.10.11/24", "10.10.10.1")
+    assert found(net, "PC1 has the static address 10.10.10.11, which R1's DHCP pool STAFF can lease")
+
+
+def test_etherchannel_protocol_and_mode_mismatches():
+    net = campus_net()
+    for p in ("FastEthernet0/23", "FastEthernet0/24"):
+        edit(net.device("DSW"), " channel-group 1 mode active", " channel-group 1 mode desirable", f"interface {p}")
+    (p,) = found(net, "EtherChannel mismatch")
+    assert p == (
+        "EtherChannel mismatch: DSW.FastEthernet0/23, FastEthernet0/24 `channel-group 1 mode desirable` and "
+        "ASW.FastEthernet0/23, FastEthernet0/24 `channel-group 1 mode passive`: one end is LACP "
+        "(active/passive), the other PAgP (desirable/auto)"
+    )
+    net = campus_net()
+    for p in ("FastEthernet0/23", "FastEthernet0/24"):
+        edit(net.device("DSW"), " channel-group 1 mode active", " channel-group 1 mode passive", f"interface {p}")
+    assert found(net, "two LACP passive ends never start the negotiation")
+
+
+def test_etherchannel_member_left_out_and_member_against_port_channel():
+    net = campus_net()
+    edit(net.device("ASW"), " channel-group 1 mode passive", None, "interface FastEthernet0/24")
+    assert found(net, "DSW.FastEthernet0/24 is in `channel-group 1 mode active`, but ASW.FastEthernet0/24")
+    net = campus_net()
+    net.device("DSW").config(["interface port-channel 1", " switchport trunk native vlan 1"])
+    assert found(net, "DSW.FastEthernet0/23 differs from its Port-channel1: native VLAN 99 against 1")
+
+
+def test_channel_numbers_are_local():
+    net = campus_net()
+    asw = net.device("ASW")
+    asw.running_config = [
+        ln.replace("channel-group 1 mode", "channel-group 2 mode").replace("Port-channel1", "Port-channel2")
+        for ln in asw.running_config
+    ]
+    assert audit(net) == []
+
+
+def test_a_router_tag_on_the_switches_native_vlan():
+    net = campus_net()
+    edit(net.device("R1"), " encapsulation dot1Q 99 native", " encapsulation dot1Q 99")
+    assert found(
+        net, "R1.GigabitEthernet0/0.99 expects VLAN 99 tagged (`encapsulation dot1Q 99`), but DSW.GigabitEthernet0/1"
+    )
+
+
+def test_a_switch_between_two_users_of_a_vlan_that_lacks_it():
+    net = campus_net()
+    net.device("DSW").remove_vlan(30)
+    assert found(net, "DSW has no VLAN 30 in its VLAN database, but VLAN 30 is used on both sides of it")
+
+
+def test_switch_management_default_gateway():
+    net = campus_net()
+    asw = net.device("ASW")
+    asw.config(["interface vlan 99", " ip address 10.10.99.3 255.255.255.0", "ip default-gateway 10.10.99.1"])
+    assert audit(net) == []
+    edit(asw, "ip default-gateway 10.10.99.1", "ip default-gateway 10.10.99.14")
+    assert found(net, "ASW: `ip default-gateway 10.10.99.14`: no device in the file has 10.10.99.14")
+    edit(asw, "ip default-gateway 10.10.99.14", "ip default-gateway 10.10.98.1")
+    assert found(net, "ASW: `ip default-gateway 10.10.98.1` is outside its management subnet (10.10.99.0/24)")
+
+
+def mls_net():
+    """A 3560 routing two VLANs with SVIs, one access switch, one PC per VLAN."""
+    net = pktlib.new(seed=12)
+    mls, sw = net.multilayer("MLS"), net.switch("SW")
+    mls["g0/1"].connect(sw["g0/1"])
+    for d in (mls, sw):
+        for v in (10, 20):
+            d.add_vlan(v)
+    mls.config(["ip routing", "interface g0/1", " switchport trunk encapsulation dot1q", " switchport mode trunk"])
+    sw.config(["interface g0/1", " switchport mode trunk"])
+    for v, port in ((10, "fa0/1"), (20, "fa0/2")):
+        mls.config([f"interface vlan {v}", f" ip address 10.0.{v}.1 255.255.255.0", " no shutdown"])
+        sw.config([f"interface {port}", " switchport mode access", f" switchport access vlan {v}"])
+        net.pc(f"PC{v}", ip=f"10.0.{v}.10/24", gateway=f"10.0.{v}.1")["fa0"].connect(sw[port])
+    return net
+
+
+def test_layer3_switch_base_is_clean():
+    assert audit(mls_net()) == []
+
+
+def test_layer3_switch_without_ip_routing():
+    net = mls_net()
+    edit(net.device("MLS"), "ip routing", None)
+    assert found(net, "MLS has no `ip routing`, but PC10, PC20 use its interfaces as their gateway")
+
+
+def test_an_address_on_a_switchport_and_a_routed_port_facing_a_trunk(net):
+    mls, sw = net.multilayer("MLS"), net.switch("SW")
+    mls["fa0/1"].connect(sw["fa0/1"])
+    sw.config(["interface fa0/1", " switchport mode trunk"])
+    mls.running_config = [
+        *mls.running_config[:-1],
+        "interface FastEthernet0/2",
+        " ip address 10.9.9.1 255.255.255.0",
+        "end",
+    ]
+    assert found(net, "MLS.FastEthernet0/2 has `ip address` but is a switchport (no `no switchport`)")
+    mls.config(["interface fa0/1", " no switchport", " ip address 10.8.8.1 255.255.255.0"])
+    assert found(
+        net,
+        "MLS.FastEthernet0/1 is a routed port (`no switchport`), but SW.FastEthernet0/1 at the other end is a trunk",
+    )
+
+
+# ---- files from older Packet Tracers
+
+
+def _old_style(net, old, new):
+    """The network's XML with one cable end's port renamed, as an older release wrote it."""
+    xml = pktlib.decode(net.to_bytes()).decode()
+    assert f"<PORT>{old}</PORT>" in xml
+    return pktlib.Network.from_xml(xml.replace(f"<PORT>{old}</PORT>", f"<PORT>{new}</PORT>", 1), strict=False)
+
+
+def test_a_pc_port_named_without_its_number():
+    """Packet Tracer 5.3.3 writes a PC's one port as "FastEthernet" in the cable record (a lab
+    saved there, 4 Dec 2026: pktlib stopped with "has no port 'FastEthernet'")."""
+    net = pktlib.new(seed=13)
+    sw = net.switch("SW")
+    net.pc("PC", ip="10.0.0.1/24")["fa0"].connect(sw["fa0/1"])
+    old = _old_style(net, "FastEthernet0", "FastEthernet")
+    pc = old.device("PC")
+    assert pc.port("FastEthernet").name == "FastEthernet0"
+    assert pc["fa0"].peer is not None and pc["fa0"].peer.name == "FastEthernet0/1"
+    assert old.link_at("PC", "FastEthernet0") is not None
+    assert audit(old) == []
+
+
+def test_a_cable_to_a_port_nobody_has_is_a_finding_not_a_crash():
+    net = pktlib.new(seed=13)
+    sw = net.switch("SW")
+    net.pc("PC", ip="10.0.0.1/24")["fa0"].connect(sw["fa0/1"])
+    old = _old_style(net, "FastEthernet0", "Ethernet9")
+    (p,) = audit(old)
+    assert p.startswith("A cable can't be followed: PC has no port") and p.devices == ("PC", "SW")
+
+
+def test_cli_audit_says_when_the_edition_is_untested(tmp_path):
+    net = pktlib.new(seed=13)
+    net.switch("SW")
+    xml = pktlib.decode(net.to_bytes()).decode()
+    version = pktlib.Network.from_xml(xml).version
+    f = tmp_path / "old.pkt"
+    f.write_bytes(
+        pktlib.encode(xml.replace(f"<VERSION>{version}</VERSION>", "<VERSION>6.2.0.0052</VERSION>", 1).encode())
+    )
+    run = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(f)], capture_output=True, text=True)
+    assert run.returncode == 0 and "nothing found" in run.stdout
+    assert "saved by Packet Tracer 6.2.0.0052, which pktlib wasn't tested on" in run.stderr
+
+
+# ---- fourth round: faults a troubleshooting lab stacks on one link
+
+
+def test_the_wrong_cable_type(net):
+    """The cable connect() picks is the one each pair of ports was seen coming up on in Packet
+    Tracer 8.2; the other kind is reported. Gigabit at both ends came up on either."""
+    sw, r = net.switch("SW"), net.router("R", "1841")
+    pc = net.pc("PC", ip="10.0.0.10/24")
+    pc["fa0"].connect(sw["fa0/1"], cable="cross")
+    r["fa0/0"].connect(sw["fa0/2"])
+    assert found(
+        net,
+        "PC.FastEthernet0 to SW.FastEthernet0/1 is a cross-over cable; "
+        "Packet Tracer brings this link up only with a straight-through",
+    )
+    sw2 = net.switch("SW2")
+    sw["fa0/3"].connect(sw2["fa0/3"], cable="straight")
+    assert found(
+        net,
+        "SW.FastEthernet0/3 to SW2.FastEthernet0/3 is a straight-through cable; "
+        "Packet Tracer brings this link up only with a cross-over",
+    )
+    sw["g0/1"].connect(sw2["g0/1"], cable="straight")
+    assert not found(net, "SW.GigabitEthernet0/1 to SW2")
+
+
+def test_a_router_port_with_no_address_facing_an_addressed_one():
+    net = routing_net()
+    r = net.device("R2")
+    r.running_config = [ln for ln in r.running_config if ln != " ip address 10.0.12.2 255.255.255.0"]
+    assert found(net, "R2.Serial0/0/0 has no IP address, but it's cabled to R1.Serial0/0/0 (10.0.12.1/24)")
+
+
+def test_a_router_port_with_no_address_facing_hosts():
+    net = routing_net()
+    r = net.device("R4")
+    r.running_config = [ln for ln in r.running_config if ln != " ip address 192.168.4.1 255.255.255.0"]
+    assert found(net, "R4.FastEthernet0/0 has no IP address, but hosts are on its segment: PC1")
+
+
+def test_a_missing_network_statement_is_reported_when_the_link_is_misaddressed_too():
+    """Labs stack a wrong address and a missing network line on one link: report both."""
+    net = routing_net()
+    edit(net.device("R2"), " ip address 10.0.12.2 255.255.255.0", " ip address 10.0.13.2 255.255.255.0")
+    edit(net.device("R1"), " network 10.0.0.0")
+    assert found(net, "are cabled together but in different subnets")
+    assert found(
+        net,
+        "R1.Serial0/0/0 (10.0.12.1/24) is cabled to R2, which runs RIP too, "
+        "but R1's RIP network statements don't cover it",
+    )
+
+
+def test_rip_version_across_a_cable_even_when_the_link_is_misaddressed():
+    net = routing_net()
+    edit(net.device("R4"), " version 2")
+    edit(net.device("R4"), " ip address 10.0.34.2 255.255.255.0", " ip address 10.0.43.2 255.255.255.0")
+    assert found(
+        net,
+        "RIP version mismatch across the cable R3.Serial0/0/1 to R4.Serial0/0/0: R3 runs version 2, R4 runs version 1",
+    )
+
+
+def test_a_shut_lan_is_still_checked_for_its_network_statement():
+    net = routing_net()
+    edit(net.device("R5"), " network 192.168.5.0 0.0.0.255 area 10")
+    net.device("R5").config(["interface fa0/1", " shutdown"])
+    assert found(net, "R5.FastEthernet0/1 (192.168.5.0/24, with PC2) isn't in any of R5's OSPF network statements")
+
+
+def test_a_host_with_no_gateway_on_a_lan_whose_router_port_is_misaddressed():
+    net = routing_net()
+    net.device("PC1").set_ip("192.168.4.10/24", "")
+    edit(net.device("R4"), " ip address 192.168.4.1 255.255.255.0", " ip address 192.168.44.1 255.255.255.0")
+    assert found(net, "PC1 has no default gateway, and R4 is on its LAN")
+
+
+def test_a_host_in_a_vlan_no_router_serves():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    net.device("SW0").add_vlan(30)
+    sw1.config(["interface fa0/3", " switchport mode access", " switchport access vlan 30"])
+    net.pc("PC3", ip="192.168.30.10/24", gateway="192.168.30.1")["fa0"].connect(sw1["fa0/3"])
+    assert found(
+        net,
+        "PC3 on SW1.FastEthernet0/3 in VLAN 30 has no router on its segment, though other VLANs on those switches do",
+    )

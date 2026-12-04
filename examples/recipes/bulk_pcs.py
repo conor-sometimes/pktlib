@@ -66,6 +66,12 @@ for name, address, vlan in rows:
     port.connect(pc["fa0"])
     port.device.config(f"interface {port.name}\n switchport mode access\n switchport access vlan {vlan}")
 
+# every switch needs every VLAN: a trunk carries a VLAN only through switches that have it
+# (`switchport access vlan` creates it on the access switch alone)
+for sw in switches:
+    for vlan in sorted(gateways):
+        sw.add_vlan(vlan)
+
 r1.config("interface g0/0\n no shutdown")
 for vlan, (gw, network) in sorted(gateways.items()):
     r1.config(f"interface g0/0.{vlan}\n encapsulation dot1Q {vlan}\n ip address {gw} {network.netmask}")

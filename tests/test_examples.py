@@ -55,7 +55,9 @@ def test_practice_lab_is_seeded(tmp_path, monkeypatch):
     runpy.run_path(str(example("practice_lab.py")), run_name="__main__")
     assert (tmp_path / "practice_lab_answers.txt").read_text() == first
     problems = audit(pktlib.load(tmp_path / "practice_lab.pkt"))
-    assert problems and all("shut down" in p or "isn't any router" in p for p in problems)  # routers left for you
+    assert problems and all(  # routers left for you
+        "shut down" in p or "isn't any router" in p or "has no IP address" in p for p in problems
+    )
 
 
 def test_audit_catches_problems(routed):
@@ -120,6 +122,31 @@ def test_solar_system_is_clean_apart_from_pluto(tmp_path, monkeypatch):
     net = pktlib.load(tmp_path / "solar_system.pkt")
     assert audit(net) == ["PLUTO's gateway 10.9.0.1 isn't any router's address"]
     assert len([d for d in net.devices if d.kind == "Router"]) == 9  # 8 planets + mission control
+
+
+def test_vlans_trunks_audit_flags_the_pruned_vlan_and_nothing_else(tmp_path, monkeypatch):
+    """VLAN 30 is left off the SW1 to SW2 trunk on purpose (LAB2 can't reach LAB1)."""
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(example("vlans_trunks.py")), run_name="__main__")
+    found = audit(pktlib.load(tmp_path / "vlans_trunks.pkt"))
+    assert [p.split(" (")[0] for p in found] == ["SW1.GigabitEthernet0/1", "SW2.GigabitEthernet0/1"]
+    assert all("leaves out VLAN 30, which is used on both sides" in p for p in found)
+
+
+def test_port_security_audit_flags_the_rogue_and_nothing_else(tmp_path, monkeypatch):
+    """Fa0/3 expects the registered laptop's MAC and ROGUE is on the cable, on purpose."""
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(example("port_security.py")), run_name="__main__")
+    (found,) = audit(pktlib.load(tmp_path / "port_security.pkt"))
+    assert found.startswith("SW1.FastEthernet0/3 has port security for 0060.2f11.2233") and "ROGUE" in found
+
+
+def test_redistribution_audit_flags_the_lab_lan_and_nothing_else(tmp_path, monkeypatch):
+    """RIP-B's LAB LAN is never advertised, on purpose."""
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(example("redistribution.py")), run_name="__main__")
+    (found,) = audit(pktlib.load(tmp_path / "redistribution.pkt"))
+    assert found.startswith("RIP-B.FastEthernet0/1 (172.31.0.0/24, with LAB-PC) isn't in any of RIP-B's")
 
 
 def test_datacentres_full_mesh(tmp_path, monkeypatch):

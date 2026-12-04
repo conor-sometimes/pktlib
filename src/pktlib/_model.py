@@ -426,8 +426,13 @@ class Port:
 
     @property
     def mode(self) -> str | None:
-        """`switchport mode`: 'access', 'trunk', ... or None if not set."""
-        return self._switchport("switchport", "mode")
+        """`switchport mode`: 'access', 'trunk', 'dynamic auto', 'dynamic desirable', ... as
+        written, or None if not set."""
+        for line in self.device.interface_config(self.name).values():
+            words = line.split()
+            if len(words) in (3, 4) and _abbrev(words[0].lower(), "switchport") and _abbrev(words[1].lower(), "mode"):
+                return " ".join(words[2:])
+        return None
 
     @property
     def access_vlan(self) -> int | None:
@@ -1541,6 +1546,13 @@ class Ports(Mapping[str, Port]):
         for real, port in self._ports.items():
             if real.lower() == name.strip().lower():
                 return port
+        # Packet Tracer 5.x names a PC's one port "FastEthernet" in a link record (5.3.3, a
+        # lab saved there, 4 Dec 2026): a type with no number is the only port of that type
+        bare = name.strip().lower()
+        if bare and not any(c.isdigit() for c in bare):
+            alike = [p for real, p in self._ports.items() if real.lower().rstrip("0123456789") == bare]
+            if len(alike) == 1:
+                return alike[0]
         try:
             want = canonical_port(name)
         except PktError:
@@ -2347,6 +2359,10 @@ class Network:
         for link in self.links:
             if want in link.ends:
                 return link
+            for end in link.ends:  # an end written the old way ("FastEthernet" for FastEthernet0)
+                same = end.device == dev.name and end.port != want[1] and end.port in dev.ports
+                if same and dev.ports[end.port].name == want[1]:
+                    return link
         return None
 
     def auto_cable(self, a: Port, b: Port) -> Cable:

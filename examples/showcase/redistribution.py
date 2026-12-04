@@ -23,6 +23,8 @@ Check in Packet Tracer:
   STUB-PC ping 10.2.2.10 (EIGRP-PC)    -> static to EIGRP
   DC-SERVER ping 172.31.0.10 (LAB-PC)  -> fails: the lab is never advertised
   Or click the ping scenarios under the workspace.
+
+`pktlib audit redistribution.pkt` reports the LAB LAN on purpose, and nothing else.
 """
 
 import pktlib

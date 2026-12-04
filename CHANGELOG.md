@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `audit()` compares what two devices say about the same thing. Switching: trunk against
+  access (or access in two VLANs) on a switch link, native VLAN mismatch, an allowed list
+  leaving out a VLAN used beyond the trunk, a host's access VLAN against its gateway's dot1Q
+  tag, dot1Q sub-interfaces cabled to an access port, a VTP client's VLAN missing from the
+  server, VTP domain or password mismatch across a trunk, a dot1Q tag no switch has, a shut
+  sub-interface used as a gateway. Hosts: a mask that puts the host in a different network
+  from its gateway interface. Routing: RIP, OSPF or EIGRP covering a shared link at one end
+  only, RIP version, OSPF area and EIGRP AS mismatch, `passive-interface` towards a
+  neighbour, a LAN with hosts nothing advertises, one-way redistribution, redistribution into
+  RIP or EIGRP with no metric, a static route's next hop off every connected subnet. A planted
+  fault test on two lab networks went from 5 of 28 faults noticed to 25.
+- Second round, from six harder troubleshooting files (28 of 30 faults now noticed, none of
+  their 12 red herrings): DTP that can't make a trunk (auto on both ends, `nonegotiate` facing
+  a dynamic port), BPDU guard facing a switch, port security for a MAC that isn't the host's,
+  a sub-interface on an uncabled port, `vtp mode` text against the saved mode, a host's VLAN
+  against its gateway port's access VLAN, serial encapsulation mismatch, OSPF timer and
+  authentication mismatch, an inbound ACL that drops a neighbour's RIP, OSPF or EIGRP, an ACL
+  passing echo but not echo-reply, `redistribute` from a missing process, RIP seed metric 15
+  or more, a static next hop no device has, and a static route pointing back.
+- Third round: a model of the control plane (`_netsim`). Layer 2 segments, DHCP leases,
+  routing tables (connected, static, RIP, OSPF areas, EIGRP, redistribution) and a ping trace
+  between every pair of hosts, reported once per cause and only when no plain check explains
+  it. Plus DHCP pool checks, EtherChannel checks, a router tag on the switches' native VLAN, a
+  transit switch missing a VLAN, layer 3 switch checks, switch management default gateways,
+  OSPF stub flag and backbone in pieces, EIGRP K-values. A troubleshooting set built on two
+  new networks: 19 of 19 faults noticed in the three files the checks could be compared with.
+- Fourth round, for stacked faults: a copper cable of the wrong kind, a router port with no
+  address facing an addressed port or hosts, routing statements judged cable by cable (so a
+  missing `network` line shows even when the link's addressing is broken too), RIP versions
+  across a cable, a host with no gateway on a router's LAN, a host in a VLAN no router serves.
+- Files from Packet Tracer 5.3 name a PC's port "FastEthernet" in the cable record: it now
+  resolves to the device's only FastEthernet port. `audit()` reports a cable it can't follow
+  instead of stopping. `pktlib audit` reads a file leniently if a strict read fails, and says
+  when the file comes from a release pktlib wasn't tested on.
+- `audit(net, hardening=True)` also lists RIP version 2 with auto-summary left on, on a router
+  with a subnetted network.
+
+### Changed
+
+- `examples/recipes/bulk_pcs.py` gives every switch every VLAN: SW1 had no VLAN 30, so the
+  staff PCs on SW2 couldn't reach their gateway. `redistribution.py`'s unadvertised LAB LAN
+  is now reported (on purpose; a test pins it).
+- `Port.mode` returns two-word modes (`"dynamic auto"`, `"dynamic desirable"`) instead of None.
+- A shut router port with no cable no longer counts in "is on more than one port": it never
+  uses its address.
+- A switch port cabled to a host and shut down is now "cabled but shut down", as router ports
+  were. Switch-to-switch ports are still left alone (a shut one can break a loop on purpose).
+- `examples/labs/fault_lab.py` and `examples/recipes/grade_folder.py` mark the wrong-VLAN
+  fault `audit_says=`, since the audit now sees it. `vlans_trunks.py` and `port_security.py`
+  each break one thing on purpose, and the audit now reports it (tests pin that it's the only
+  finding).
+
 ## 0.3.0 (1 Dec 2026)
 
 ### Added

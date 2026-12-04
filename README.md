@@ -57,7 +57,10 @@ The latest unreleased version: `pip install git+https://github.com/conor-sometim
 - **Activities** (`.pka`, `pktlib.activity`): read one, score a network against it, or write
   a new one from two networks that Packet Tracer grades with Check Results.
 - **Check** a file before handing it in: `pktlib audit lab.pkt` finds duplicate addresses,
-  wrong gateways, shut ports, missing clock rates and config Packet Tracer drops.
+  wrong gateways, shut ports, missing clock rates, config Packet Tracer drops, and config two
+  devices disagree on: trunk against access, DTP, native VLAN, allowed VLANs, VTP, port
+  security, a network statement at one end of a link, RIP version, OSPF area, timers and keys,
+  serial encapsulation, ACLs that drop routing updates, redistribution, static next hops.
 - **Teach** with it: troubleshooting labs with planted faults, an answer key and grading
   (`pktlib.lab`); ping checks students click in Packet Tracer.
 - **Round-trip**: `pktlib dump lab.pkt` turns any file into a script that rebuilds it.
@@ -72,7 +75,7 @@ lists what and how we know.
 |---|---|
 | `pktlib info lab.pkt` | devices, links and addresses (a `.pka`: its items and tests; `--answers` adds the values) |
 | `pktlib audit lab.pkt` | problems you can see without running the simulation; exit code 1 if any (a `.pka`: its answer network) |
-| `pktlib audit --hardening lab.pkt` | the same, plus security settings a marker checks: DTP on trunk ports, leftover access VLANs, SSH-only VTY lines |
+| `pktlib audit --hardening lab.pkt` | the same, plus good practice a marker checks: DTP on trunk ports, leftover access VLANs, SSH-only VTY lines, RIP auto-summary off |
 | `pktlib log lab.pkt` | the commands typed in the file, with times (Options > View Command Log) |
 | `pktlib dump lab.pkt [out.py]` | a Python script that rebuilds the file |
 | `pktlib decode lab.pkt [out.xml]` / `encode in.xml out.pkt` | the raw XML |

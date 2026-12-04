@@ -6,7 +6,7 @@ pktlib info    in.pkt                devices, ports in use, links, addresses
                                      (a .pka: its items and tests; --answers adds
                                      the values, then the answer network)
 pktlib audit   in.pkt                what's wrong that can be seen in the file (exit 1 if anything)
-pktlib audit --hardening in.pkt     the same, plus security settings a marker checks
+pktlib audit --hardening in.pkt     the same, plus good practice a marker checks
                                      (a .pka: its answer network)
 pktlib dump    in.pkt  [out.py]      .pkt -> a Python script that rebuilds it
 """
@@ -112,8 +112,19 @@ def _audit_files(paths: list[str], *, hardening: bool = False) -> int:
     bad = 0
     for path in paths:
         try:
-            opened = _open(path)
-            found = audit(opened.answer if isinstance(opened, Activity) else opened, hardening=hardening)
+            try:
+                opened = _open(path)
+            except PktError as e:  # an older or odd file: read what can be read, and say so
+                opened = _open(path, strict=False)
+                print(f"pktlib: {path}: read leniently ({e})", file=sys.stderr)
+            net = opened.answer if isinstance(opened, Activity) else opened
+            if not net.edition:
+                print(
+                    f"pktlib: {path}: saved by Packet Tracer {net.version}, which pktlib wasn't tested on; "
+                    "the audit reads it the same way",
+                    file=sys.stderr,
+                )
+            found = audit(net, hardening=hardening)
         except PktError as e:
             print(f"pktlib: {path}: {e}", file=sys.stderr)
             bad += 1
@@ -149,7 +160,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("audit")
     p.add_argument("src", nargs="+")
     p.add_argument(
-        "--hardening", action="store_true", help="also security settings a marker checks (DTP, trunk ports, VTY SSH)"
+        "--hardening",
+        action="store_true",
+        help="also good practice a marker checks (DTP, trunk ports, VTY SSH, RIP auto-summary)",
     )
     sub.add_parser("log", help="list the commands typed in the file (Options > View Command Log)").add_argument("src")
     args = ap.parse_args(argv)
