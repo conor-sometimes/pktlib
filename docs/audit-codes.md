@@ -563,7 +563,7 @@ A device that is cabled to others, or is their gateway, is switched off.
 - why: nothing passes through a device that's switched off; everything behind it follows from this
 - fix: click {dev}, Physical tab, and press the power button
 
-### PT0209: config for a port whose module isn't fitted (error)
+### PT0209: config for a port whose module isn't fitted (warning)
 
 The config names an interface that only exists with a module the device doesn't have.
 - why: the module that has this port isn't in the router, so the port, and any cable to it, doesn't exist
@@ -571,7 +571,7 @@ The config names an interface that only exists with a module the device doesn't 
 
 ## PT05xx: routing (any protocol) and static routes
 
-### PT0515: a network statement that matches no interface (error)
+### PT0515: a network statement that matches no interface (warning)
 
 Each network statement should match at least one of the router's interfaces.
 - why: a statement that matches no interface puts nothing into the protocol
@@ -583,10 +583,10 @@ Two routers cabled together run different routing protocols with none in common.
 - why: the two routers never exchange routes over this link, and nobody redistributes between them here
 - fix: run one protocol on both ends of the link (or redistribute on a router that runs both)
 
-### PT0517: `default-information originate` with no default (error)
+### PT0517: `default-information originate` with no default (note)
 
 OSPF originates a default only when the router has a default route of its own, unless `always` is given.
-- why: without `always`, a router sends a default only when it has one itself
+- why: harmless on its own: without `always`, a router sends a default only when it has one
 - fix: on {dev}: ip route 0.0.0.0 0.0.0.0 <next hop to the outside> (or `default-information originate always`)
 
 ### PT0518: a default route kept to one router (error)
@@ -635,7 +635,7 @@ A host port with no VLAN set, among host ports that all have one.
 
 ## PT10xx: hosts and gateways
 
-### PT1006: a host with no network card (error)
+### PT1006: a host with no network card (warning)
 
 A PC, server or printer has no Ethernet port.
 - why: without a NIC the host can't be cabled
@@ -672,6 +672,22 @@ The config register isn't the normal 0x2102.
 A `boot system` line names a file flash doesn't have.
 - why: the router can't boot that image
 - fix: on {dev}: no {line}, or copy the image to flash
+
+## PT07xx: OSPF
+
+### PT0709: OSPF area differs across a cable (error)
+
+Both ends of a cable run OSPF on it in different areas (reported even when the addresses are wrong too).
+- why: once the addressing is fixed, the routers still won't become neighbours
+- fix: put the link in one area on both routers' network statements
+
+## PT10xx: hosts and gateways
+
+### PT1008: a host in another subnet from the rest of its LAN (warning)
+
+A static host's subnet differs from the subnet two or more other hosts on the same LAN share.
+- why: the hosts around it agree on one subnet; this one has a different address or mask
+- fix: on {host}: Desktop > IP Configuration: an address and mask in the LAN's subnet
 
 ## PT13xx: the network model (pings traced end to end)
 

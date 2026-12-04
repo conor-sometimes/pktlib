@@ -129,6 +129,8 @@ SAMPLES = {
     "PT1402": "R1's startup-config differs from its running-config (running only: `network 10.0.0.0` under `router rip`): a reload goes back to the saved one (`copy running-config startup-config`)",
     "PT1403": "R1's config register is 0x2142, not 0x2102: 0x2142 ignores the startup-config at boot (`config-register 0x2102`)",
     "PT1405": "R1: `boot system flash:c2900-old.bin` names c2900-old.bin, which isn't in flash",
+    "PT0709": "OSPF area differs across the cable R3.FastEthernet0/0 to R5.FastEthernet0/0: R3 has it in area 10, R5 in area 0 (and the two ends aren't in one subnet yet)",
+    "PT1008": "P5 is in 192.168.11.0/24, but the other hosts on its LAN (P3, P4, PC1) are in 192.168.10.0/24",
 }
 
 
@@ -149,7 +151,7 @@ def test_every_code_has_a_sentence_that_maps_to_it(code):
 
 def test_hardening_findings_are_notes_and_the_rest_are_not():
     for c in CODES:
-        assert (c.severity == "note") == (c.code.startswith("PT12")), c.code
+        assert (c.severity == "note") == (c.code.startswith("PT12") or c.code == "PT0517"), c.code
 
 
 def native_mismatch():

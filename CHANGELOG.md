@@ -11,12 +11,19 @@
   - a `network` statement that matches no interface
   - EIGRP AS across a cable whatever its addressing
   - two routers with no routing protocol in common
-  - `default-information originate` with no default, and a default kept to one router
+  - a default kept to one router; `default-information originate` with no default is a
+    hardening note (it sends nothing), named as the cause when no router has a default
   - redistribution into OSPF without `subnets`
   - a switch's management SVI shut
   - RIP auto-summary over a split classful network
   - DHCP clients in a VLAN no router serves
   - the shut uplink or pruned trunk that cuts a host off
+- One finding per cause: a host's wrong address (a duplicate, a cable in two subnets, a gateway
+  outside it) is one error with the rest as notes; a device that differs from every neighbour
+  (VTP domain, native VLAN, K-values, ...) is one error, not one per link; routers missing a
+  route for one reason are one finding. VTP findings show the VTP settings as evidence.
+- A host whose subnet differs from the other hosts on its LAN; OSPF area across a cable even
+  when the addresses are broken.
 - Saved config: a configured device with nothing saved, a startup-config that differs from the
   running-config, a fault that only the startup-config has ("After a reload: ..."), a config
   register other than 0x2102, a `boot system` image that isn't in flash.

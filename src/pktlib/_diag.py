@@ -169,6 +169,21 @@ def _evidence(net: Network, configs: dict[str, list[tuple[str, list[str]]]], p: 
             ):
                 ghost = f" (no {key})"
                 out.append(Evidence(d, ghost, (2, len(ghost) - 1), "not set"))
+    # VTP lives in the VLAN database, not the running config: show what the device has
+    if code.code in ("PT0312", "PT0313", "PT0314"):
+        field = {"PT0312": "domain", "PT0313": "password", "PT0314": "mode"}[code.code]
+        for d in [groups.get("dev"), groups.get("dev2"), *p.devices]:
+            if not d or any(e.device == d and e.line.startswith("vtp ") for e in out):
+                continue
+            try:
+                vtp = net.device(d).vtp
+            except Exception:  # noqa: BLE001  a name that isn't a device
+                continue
+            if vtp is None:
+                continue
+            value = getattr(vtp, field)
+            line = f"vtp {field} {value}"
+            out.append(Evidence(d, line, (len(line) - len(value), len(line)) if value else None, field))
     # quoted config lines (`ip route ...`, `redistribute ospf 1`, `line vty 0 4`), each shown
     # once, on the last device named that has it (a hint names its router last)
     for quoted in dict.fromkeys(re.findall(r"`([^`]+)`", text)):
@@ -232,6 +247,51 @@ def _host_line(net: Network, name: str) -> str:
 CONSEQUENCES = {"PT1001", "PT1002", "PT1304", "PT1305"}
 # faults that leave a host without a working gateway: its own gateway finding becomes a note
 CAUSES = {"PT0110", "PT0201", "PT0318", "PT0319", "PT1005"}
+
+
+# one wrong host address shows up as all of these; the first one found, in this order, stands
+# for the rest
+HOST_ADDRESS = ("PT0104", "PT0107", "PT1003")
+# one switch or router that differs from all its neighbours shows up once per link
+PER_LINK = {"PT0303", "PT0312", "PT0313", "PT0315", "PT0601", "PT0701", "PT0702", "PT0801", "PT0802", "PT0803"}
+
+
+def group(problems: list[Problem], hosts: set[str]) -> list[Problem]:
+    """One finding per cause: a host's wrong address (a duplicate, a cable in two subnets, a
+    gateway outside it) is one error with the rest as notes, and a device that disagrees with
+    every neighbour on the same thing is one error, not one per link."""
+    gone: set[int] = set()
+    for host in sorted(hosts):
+        mine = [p for p in problems if p.code in HOST_ADDRESS and host in p.devices]
+        if len(mine) < 2:
+            continue
+        mine.sort(key=lambda p: HOST_ADDRESS.index(p.code))
+        root = mine[0]
+        for p in mine[1:]:
+            if id(p) not in gone:
+                root.notes = [*root.notes, f"also: {p}"]
+                gone.add(id(p))
+    by_code: dict[str, list[Problem]] = {}
+    for p in problems:
+        if p.code in PER_LINK and id(p) not in gone:
+            by_code.setdefault(p.code, []).append(p)
+    for same in by_code.values():
+        if len(same) < 2:
+            continue
+        counts: dict[str, int] = {}
+        for p in same:
+            for d in p.devices:
+                counts[d] = counts.get(d, 0) + 1
+        odd, n = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+        if n < 2:
+            continue
+        mine = [p for p in same if odd in p.devices]
+        root = mine[0]
+        root.notes = [f"{odd} differs from all {len(mine)} of its neighbours here", *root.notes]
+        for p in mine[1:]:
+            root.notes = [*root.notes, f"also: {p}"]
+            gone.add(id(p))
+    return [p for p in problems if id(p) not in gone]
 
 
 def fold(problems: list[Problem]) -> list[Problem]:

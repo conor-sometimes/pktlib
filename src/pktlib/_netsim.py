@@ -920,7 +920,7 @@ def _redistribute(
                 w = ln.split()
                 if w[:1] == ["default-information"] and "originate" in w:
                     has = any(r.prefix.prefixlen == 0 and r.source != p.kind for r in tables[n])
-                    if has or "always" in w or hopeful:
+                    if has or "always" in w:
                         out[(n, p.kind, p.ident)][Net("0.0.0.0/0")] = 1
                 if w[:1] != ["redistribute"] or len(w) < 2:
                     continue
@@ -1105,6 +1105,7 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
         if h.name in m.hosts:
             h.ip, h.gateway = m.hosts[h.name].ip, m.hosts[h.name].gateway
     found += _gaps(m, mh, list(earlier) + found)
+    found += _odd_hosts(m, mh, [t for t, _d in list(earlier) + found])
     named = {d for _t, devs in list(earlier) + found for d in devs}
     said = " ".join(t for t, _d in list(earlier) + found)
     hosts = sorted((h for h in m.hosts.values() if h.ip is not None and h.name not in m.opaque), key=lambda h: h.name)
@@ -1156,12 +1157,25 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
                 continue
             entry = stops.setdefault(stop.key, (stop, []))
             entry[1].append((s.name, d.name))
+    by_cause: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     for stop, pairs in stops.values():
         text, devs = _say(m, tables, stop, pairs)
         hint = text.split(" reaches it by `")[1].split("`")[0] if " reaches it by `" in text else None
         if hint is not None and f"`{hint}`" in said:
             continue  # the static route it rests on is already reported
-        found.append((text, devs))
+        cause = text.split(" stop there): ", 1)[1] if " stop there): " in text else ""
+        if cause:
+            by_cause.setdefault(cause, []).append((text, devs))
+        else:
+            found.append((text, devs))
+    for cause, items in by_cause.items():  # several routers missing a route for one reason: one finding
+        if len(items) == 1:
+            found.append(items[0])
+            continue
+        names = [t.split(" has no route")[0] for t, _d in items]
+        nets = sorted({t.split(" has no route to ")[1].split(" (pings")[0] for t, _d in items})
+        devs_all = tuple(dict.fromkeys(d for _t, ds in items for d in ds))
+        found.append((f"{', '.join(names)} have no route to {', '.join(nets)}: {cause}", devs_all))
     return found
 
 
@@ -1341,7 +1355,8 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
                     for q in sp.device
                     if q.name != sp.name and q.link is not None and q.peer is not None and not q.peer.device.has_ios
                 ]
-                if others and all(v != 1 for v in others) and not any(h.name in d for _t, d in earlier):
+                vlan_said = any(t.startswith(f"{h.name} is on ") for t in said)  # its VLAN is reported already
+                if others and all(v != 1 for v in others) and not vlan_said:
                     out.append(
                         (
                             f"{h.name} is on {sp.device.name}.{sp.name}, which has no VLAN set (VLAN 1), while every "
@@ -1349,6 +1364,44 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
                             (h.name, sp.device.name),
                         )
                     )
+    return out
+
+
+def _odd_hosts(m: Model, mh: Model, said: list[str]) -> list[Found]:
+    """A static host whose subnet differs from the other hosts on its LAN, where at least two
+    of them agree, and none of the LAN's router ports says otherwise."""
+    out: list[Found] = []
+    by_seg: dict[object, list[Host]] = defaultdict(list)
+    for h in mh.hosts.values():
+        if h.ip is not None and not h.dhcp and h.name not in m.opaque:
+            by_seg[h.seg].append(h)
+    for seg, hosts in by_seg.items():
+        if len(hosts) < 3:
+            continue
+        nets: dict[Net, list[str]] = defaultdict(list)
+        for h in hosts:
+            assert h.ip is not None
+            nets[h.ip.network].append(h.name)
+        (common, agree), *_ = sorted(nets.items(), key=lambda kv: -len(kv[1]))
+        if len(agree) < 2 or len(nets) == 1:
+            continue
+        routers_here = [i.iface.network for i in mh.l3 if i.seg == seg]
+        for net_, names in nets.items():
+            if net_ == common or len(names) >= len(agree) or net_ in routers_here:
+                continue
+            for name in names:
+                if any(
+                    t.startswith(name) and ("subnet" in t or "more than one" in t or t.startswith(f"{name} is on "))
+                    for t in said
+                ):
+                    continue  # its address, or its VLAN, is reported already
+                out.append(
+                    (
+                        f"{name} is in {net_}, but the other hosts on its LAN ({', '.join(sorted(agree)[:3])}) "
+                        f"are in {common}",
+                        (name,),
+                    )
+                )
     return out
 
 
@@ -1493,6 +1546,27 @@ def _why_missing(
                 f"(no `{want}` under {p.label})",
                 (n,),
             )
+    idle = sorted(
+        n
+        for n, me in m.ios.items()
+        if n != here
+        and not any(p.prefixlen == 0 for p, _l in me.statics)
+        and any(
+            _starts(ln, "default-information", "originate") is not None and "always" not in ln.split()
+            for p in me.runs("ospf")
+            for ln in p.body
+        )
+    )
+    outside = all(  # the missing networks sit only on routers that run no routing protocol
+        not any(i.iface.network.overlaps(n) and any(q.kind in IGPS for q in m.ios[i.dev].procs) for i in m.l3)
+        for n in missing
+    )
+    if idle and kinds and outside and not any(any(r.prefix.prefixlen == 0 for r in t) for t in tables.values()):
+        return (
+            f": no router has a default route; {idle[0]} has `default-information originate` but no default "
+            "of its own to send",
+            (idle[0],),
+        )
     own = [ln for pre, ln in m.ios[here].statics if any(pre.overlaps(_classful(n.network_address)) for n in missing)]
     if own:
         return f"; its {', '.join(f'`{ln}`' for ln in own)} doesn't cover them", ()

@@ -1219,7 +1219,12 @@ def test_two_routers_with_no_protocol_in_common(net):
 def test_default_information_originate_with_no_default():
     net = campus_net()
     edit(net.device("R2"), "ip route 0.0.0.0 0.0.0.0 10.0.99.2", None)
-    assert found(net, "R2: `default-information originate` under `router ospf 1`, but R2 has no default route")
+    # harmless by itself (it sends nothing): a hardening note, not a fault
+    assert not found(net, "R2: `default-information originate`")
+    (p,) = [p for p in audit(net, hardening=True) if p.code == "PT0517"]
+    assert p.severity == "note" and p.startswith("R2: `default-information originate` under `router ospf 1`")
+    # what breaks is that nobody has a default: the routers without one say so, naming R2
+    assert found(net, "no router has a default route; R2 has `default-information originate` but no default")
 
 
 def test_a_default_route_that_stays_on_its_router_names_the_router():
@@ -1345,3 +1350,59 @@ def test_a_config_register_that_skips_the_startup_config():
     net = routing_net()
     net.device("R1").engine.find("CONFIG_REGISTER").text = str(0x2142)
     assert found(net, "R1's config register is 0x2142, not 0x2102: 0x2142 ignores the startup-config at boot")
+
+
+def test_rip_auto_summary_with_two_routers_sharing_one_subnet_of_the_major(net):
+    """Found by a held-out lab: two routers on one /30 of 200.100.4.0/24 (and one of them with
+    `no auto-summary`) were called a split network. They share a subnet, so it isn't split."""
+    a, b = net.router("Tuam", "2911"), net.router("Athlone", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "200.100.4.1/30", "200.100.4.2/30"
+    a["g0/1"].address, b["g0/1"].address = "200.100.4.65/26", "10.9.9.1/24"
+    a.config(["router rip", " version 2", " network 200.100.4.0"])
+    b.config(["router rip", " version 2", " network 200.100.4.0", " network 10.0.0.0", " no auto-summary"])
+    assert not found(net, "is split by other networks")
+
+
+# ---- one finding per cause
+
+
+def test_one_wrong_host_address_is_one_error_with_notes():
+    """A host given its neighbour's address in another subnet: duplicate, cable in two
+    subnets, gateway outside: one error, the rest as notes."""
+    net = routing_net()
+    pc0 = net.device("PC0")
+    pc0.set_ip("192.168.4.10/24")  # PC1's address, behind R1, keeping its old gateway (a file can)
+    pc0.engine.find("GATEWAY").text = "192.168.1.1"
+    found_ = [p for p in audit(net) if "PC0" in p.devices]
+    assert [p.code for p in found_] == ["PT0104"]
+    assert any(n.startswith("also: ") and "in different subnets" in n for n in found_[0].notes)
+
+
+def test_a_switch_that_differs_from_every_neighbour_is_one_error():
+    net = switching_net()
+    net.device("SW0").config(["vtp domain OTHER"])
+    (p,) = [p for p in audit(net) if p.code == "PT0312"]
+    assert p.notes[0] == "SW0 differs from all 2 of its neighbours here"
+    assert any(n.startswith("also: VTP domain mismatch") for n in p.notes)
+    vtp = [(e.device, e.line) for e in p.evidence]
+    assert ("SW0", "vtp domain OTHER") in vtp and ("SW1", "vtp domain LAB") in vtp
+
+
+def test_a_host_whose_subnet_differs_from_the_rest_of_its_lan():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    for port in ("fa0/3", "fa0/4", "fa0/5"):
+        sw1.config([f"interface {port}", " switchport mode access", " switchport access vlan 10"])
+    net.pc("P3", ip="192.168.10.3/24", gateway="192.168.10.1")["fa0"].connect(sw1["fa0/3"])
+    net.pc("P4", ip="192.168.10.4/24", gateway="192.168.10.1")["fa0"].connect(sw1["fa0/4"])
+    net.pc("P5", ip="192.168.11.5/24")["fa0"].connect(sw1["fa0/5"])
+    assert found(net, "P5 is in 192.168.11.0/24, but the other hosts on its LAN (P3, P4, PC1) are in 192.168.10.0/24")
+
+
+def test_ospf_area_across_a_cable_with_broken_addresses():
+    net = routing_net()
+    r5 = net.device("R5")
+    edit(r5, " ip address 10.0.35.2 255.255.255.0", " ip address 10.0.53.2 255.255.255.0")
+    edit(r5, " network 10.0.35.0 0.0.0.255 area 10", " network 10.0.53.0 0.0.0.255 area 0")
+    assert found(net, "OSPF area differs across the cable R3.FastEthernet0/0 to R5.FastEthernet0/0")

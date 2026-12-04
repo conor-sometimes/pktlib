@@ -1684,6 +1684,23 @@ def _protocol_facts(net: Network, ios: dict[str, Ios]) -> list[Found]:
             continue
         key = frozenset((a.device.name, b.device.name))
         ea, eb = {p.ident for p in ia.runs("eigrp")}, {p.ident for p in ib.runs("eigrp")}
+        oa, ob = _ospf_areas(ia, a.name), _ospf_areas(ib, b.name)
+        if (
+            oa
+            and ob
+            and not oa & ob
+            and not (
+                a.name in ia.addrs and b.name in ib.addrs and ia.addrs[a.name][0].network == ib.addrs[b.name][0].network
+            )
+        ):
+            found.append(
+                (
+                    f"OSPF area differs across the cable {a.device.name}.{a.name} to {b.device.name}.{b.name}: "
+                    f"{a.device.name} has it in area {', '.join(sorted(oa))}, {b.device.name} in area "
+                    f"{', '.join(sorted(ob))} (and the two ends aren't in one subnet yet)",
+                    (a.device.name, b.device.name),
+                )
+            )
         if ea and eb and not ea & eb and key not in told:
             told.add(key)
             state = "" if a.name in ia.addrs and b.name in ib.addrs else " once the link is addressed"
@@ -1703,6 +1720,8 @@ def _protocol_facts(net: Network, ios: dict[str, Ios]) -> list[Found]:
             return {p.kind for p in me.procs if p.kind in IGPS and me.covers(p, port.name, i) is not None}
 
         ka, kb = on_link(ia, a), on_link(ib, b)
+        if _static_over(ia, a, ib, b) or _static_over(ib, b, ia, a):
+            continue  # static routes carry traffic over this link instead: by design
         runs_a = {p.kind for p in ia.procs if p.kind in IGPS}
         runs_b = {p.kind for p in ib.procs if p.kind in IGPS}
         if ka and runs_b and not (ka & runs_b) and not (kb & runs_a):
@@ -1717,23 +1736,33 @@ def _protocol_facts(net: Network, ios: dict[str, Ios]) -> list[Found]:
     return found
 
 
+def _ospf_areas(me: Ios, port: str) -> set[str]:
+    if port not in me.addrs:
+        return set()
+    i = me.addrs[port][0]
+    return {a for p in me.runs("ospf") if (a := me.covers(p, port, i)) is not None}
+
+
+def _static_over(me: Ios, port: Port, them: Ios, far: Port) -> bool:
+    """A static route on `me` out of `port`, or to the far end's address."""
+    far_ip = them.addrs[far.name][0].ip if far.name in them.addrs else None
+    for _prefix, line in me.statics:
+        w = line.split()[4:]
+        if not w:
+            continue
+        if _ip(w[0]) is not None and _ip(w[0]) == far_ip:
+            return True
+        if _ip(w[0]) is None and _canon(w[0]) == port.name:
+            return True
+    return False
+
+
 def _defaults(net: Network, ios: dict[str, Ios]) -> list[Found]:
     """`default-information originate` with no default to send, and a default route that
     stays on its router while the rest of its OSPF network has none."""
     del net
     found: list[Found] = []
     has_default = {n for n, me in ios.items() if any(prefix.prefixlen == 0 for prefix, _ln in me.statics)}
-    for name, me in ios.items():
-        for proc in me.runs("ospf"):
-            line = next((ln for ln in proc.body if _starts(ln, "default-information", "originate") is not None), None)
-            if line is not None and "always" not in line.split() and name not in has_default:
-                found.append(
-                    (
-                        f"{name}: `{line.strip()}` under {proc.label}, but {name} has no default route to send "
-                        "(and no `always`)",
-                        (name,),
-                    )
-                )
     ospf = [n for n, me in ios.items() if me.runs("ospf")]
     originators = [
         n
@@ -1939,40 +1968,56 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
                         (name,),
                     )
                 )
-    # RIP auto-summary across a split classful network
+    # RIP auto-summary across a split classful network. Routers with subnets of a major
+    # network are joined when they share one of its subnets (cable or switch between them); the
+    # network is split if that leaves more than one piece, and only a router that summarises at
+    # a border (it has the major network and another one) can do harm.
     rip = {n: me for n, me in ios.items() if me.runs("rip")}
     summarising = {
         n
         for n, me in rip.items()
-        if not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
+        if (
+            any(me.rip_version(p) == 2 for p in me.runs("rip"))
+            and not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
+        )
+        or all(me.rip_version(p) == 1 for p in me.runs("rip"))
+    }
+    covered: dict[str, list[ipaddress.IPv4Interface]] = {
+        n: [i for i, _u in me.addrs.values() if any(me.covers(p, "", i) is not None for p in me.runs("rip"))]
+        for n, me in rip.items()
     }
     majors: dict[ipaddress.IPv4Network, set[str]] = defaultdict(set)
-    for n, me in rip.items():
-        for i, _u in me.addrs.values():
-            if any(me.covers(p, "", i) is not None for p in me.runs("rip")) and i.network != _classful(i.ip):
+    for n, ifaces in covered.items():
+        for i in ifaces:
+            if i.network != _classful(i.ip):
                 majors[_classful(i.ip)].add(n)
     for major, having in majors.items():
         if len(having) < 2:
             continue
-        joined: dict[str, set[str]] = {n: {n} for n in having}
-        for link in net.links:
-            try:
-                a, b = link.ports
-            except PktError:
-                continue
-            ia, ib = ios.get(a.device.name), ios.get(b.device.name)
-            if ia is None or ib is None or a.name not in ia.addrs or b.name not in ib.addrs:
-                continue
-            if ia.addrs[a.name][0].ip in major and ib.addrs[b.name][0].ip in major:
-                group = joined.setdefault(a.device.name, {a.device.name}) | joined.setdefault(
-                    b.device.name, {b.device.name}
-                )
-                for m_ in group:
-                    joined[m_] = group
-        pieces = {frozenset(joined[n]) for n in having}
-        culprits = sorted(n for n in having if n in summarising)
-        if len(pieces) > 1 and culprits:
-            parts = " | ".join(", ".join(sorted(p & having)) for p in pieces)
+        u: dict[str, str] = {n: n for n in having}
+
+        def find(x: str, u: dict[str, str] = u) -> str:
+            while u[x] != x:
+                x = u[x]
+            return x
+
+        subnets: dict[ipaddress.IPv4Network, set[str]] = defaultdict(set)
+        for n in having:
+            for i in covered[n]:
+                if i.ip in major:
+                    subnets[i.network].add(n)
+        for routers_ in subnets.values():
+            first, *rest = sorted(routers_)
+            for r in rest:
+                u[find(r)] = find(first)
+        groups: dict[str, list[str]] = defaultdict(list)
+        for n in sorted(having):
+            groups[find(n)].append(n)
+        if len(groups) < 2:
+            continue
+        culprits = sorted(n for n in having if n in summarising and any(i.ip not in major for i in covered[n]))
+        if culprits:
+            parts = " | ".join(", ".join(g) for g in groups.values())
             found.append(
                 (
                     f"{major} is split by other networks ({parts}), and {', '.join(culprits)} run RIP with "
@@ -1980,4 +2025,27 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
                     tuple(culprits),
                 )
             )
+    return found
+
+
+def idle_origination(net: Network) -> list[Found]:
+    """`default-information originate` on a router with no default to send: harmless (it sends
+    nothing), so it's listed with the hardening notes, not as a fault."""
+    found: list[Found] = []
+    for d in net.devices:
+        if not d.has_ios:
+            continue
+        me = Ios.read(d)
+        if any(prefix.prefixlen == 0 for prefix, _ln in me.statics):
+            continue
+        for proc in me.runs("ospf"):
+            line = next((ln for ln in proc.body if _starts(ln, "default-information", "originate") is not None), None)
+            if line is not None and "always" not in line.split():
+                found.append(
+                    (
+                        f"{d.name}: `{line.strip()}` under {proc.label}, but {d.name} has no default route to send "
+                        "(and no `always`)",
+                        (d.name,),
+                    )
+                )
     return found

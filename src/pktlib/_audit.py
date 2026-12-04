@@ -34,12 +34,12 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from ._codes import Code, classify
-from ._diag import Evidence, annotate, fill, fold
+from ._diag import Evidence, annotate, fill, fold, group
 from ._diag import where as _where
 from ._errors import PktError
 from ._iosconfig import blocks, refused
 from ._model import Device, Link, Network
-from ._netlogic import SWITCHES
+from ._netlogic import SWITCHES, idle_origination
 from ._netlogic import check as _network_logic
 
 GIGABIT_ONLY = {"PT-REPEATER-NM-1CGE": "PT-REPEATER-NM-1CFE"}  # card -> the FastEthernet one to use
@@ -224,7 +224,8 @@ def audit(net: Network, *, hardening: bool = False) -> list[Problem]:
     problems += _after_reload(net, problems)
     if hardening:
         problems += _hardening(net)
-    problems = fold(problems)
+        problems += [Problem(t, *d) for t, d in idle_origination(net)]
+    problems = group(fold(problems), {d.name for d in net.devices if not d.has_ios})
     annotate(net, problems)
     return problems
 
