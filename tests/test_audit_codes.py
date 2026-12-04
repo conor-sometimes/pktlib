@@ -111,6 +111,27 @@ SAMPLES = {
     "PT1303": "R2: `ip route 0.0.0.0 0.0.0.0 GigabitEthernet0/1`: nothing on R2.GigabitEthernet0/1's segment (10.0.23.0/30) is in 0.0.0.0/0 or routes it elsewhere (pings FILES to WEB, PC1 to WEB, PC2 to WEB and 2 more stop there)",
     "PT1304": "PC1 can't reach its gateway 10.0.0.1 (pings PC1 to PC2)",
     "PT1305": "PC1 and PC2 share 10.0.0.0/24 but not a layer 2 segment (pings PC1 to PC2)",
+    "PT1404": "After a reload: R1 and R2 both run RIP and share 10.0.12.0/24, but R1's RIP network statements don't cover R1.Serial0/0/0 (10.0.12.1)",
+    "PT0208": "R4 is powered off, and it is the gateway of PC1: nothing passes through it",
+    "PT0209": "R has no Serial0/0/0 (no module fitted for it), but its config has `interface Serial0/0/0` with settings that go nowhere",
+    "PT0515": "R2: `network 192.16.20.0` under `router rip` matches none of R2's interfaces",
+    "PT0516": "A.GigabitEthernet0/0 runs RIP towards B, which runs only EIGRP: they share no routing protocol on this cable",
+    "PT0517": "R2: `default-information originate` under `router ospf 1`, but R2 has no default route to send (and no `always`)",
+    "PT0518": "R2 has `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't originate it into OSPF (no `default-information originate`), and no other OSPF router has a default",
+    "PT0708": "R3: `redistribute rip` under `router ospf 1` has no `subnets`, so subnets such as 10.0.12.0/24 stay out of OSPF",
+    "PT0803": "EIGRP AS differs across the cable A.GigabitEthernet0/0 to B.GigabitEthernet0/0: A runs AS 10, B AS 20, so they won't become neighbours once the link is addressed",
+    "PT0603": "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP with auto-summary on (no `no auto-summary`), so each advertises the whole of it",
+    "PT0604": "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP version 1, which always summarises at the classful boundary, so each advertises the whole of it",
+    "PT0325": "ASW.Vlan99 (10.10.99.3/24), its management interface, is shut down, so ASW can't be reached (`ip default-gateway 10.10.99.1` is in its subnet)",
+    "PT0326": "P4 is on SW1.FastEthernet0/4, which has no VLAN set (VLAN 1), while every other host on SW1 is in a VLAN of its own",
+    "PT1006": "NONIC has no network card (no Ethernet port), so it can't be cabled",
+    "PT1007": "PC1 is cabled to SW1.FastEthernet0/2, which is a trunk; a host needs an access port in its VLAN",
+    "PT1401": "R1 has nothing saved: a reload loses its whole config (`copy running-config startup-config`)",
+    "PT1402": "R1's startup-config differs from its running-config (running only: `network 10.0.0.0` under `router rip`): a reload goes back to the saved one (`copy running-config startup-config`)",
+    "PT1403": "R1's config register is 0x2142, not 0x2102: 0x2142 ignores the startup-config at boot (`config-register 0x2102`)",
+    "PT1405": "R1: `boot system flash:c2900-old.bin` names c2900-old.bin, which isn't in flash",
+    "PT0709": "OSPF area differs across the cable R3.FastEthernet0/0 to R5.FastEthernet0/0: R3 has it in area 10, R5 in area 0 (and the two ends aren't in one subnet yet)",
+    "PT1008": "P5 is in 192.168.11.0/24, but the other hosts on its LAN (P3, P4, PC1) are in 192.168.10.0/24",
 }
 
 
@@ -131,7 +152,7 @@ def test_every_code_has_a_sentence_that_maps_to_it(code):
 
 def test_hardening_findings_are_notes_and_the_rest_are_not():
     for c in CODES:
-        assert (c.severity == "note") == (c.code.startswith("PT12")), c.code
+        assert (c.severity == "note") == (c.code.startswith("PT12") or c.code == "PT0517"), c.code
 
 
 def native_mismatch():
@@ -195,7 +216,19 @@ def test_plain_output():
 def test_json_output():
     (line,) = render_json(native_mismatch(), "lab.pkt").splitlines()
     obj = json.loads(line)
-    assert set(obj) == {"code", "severity", "title", "message", "where", "devices", "evidence", "notes", "help", "file"}
+    assert set(obj) == {
+        "code",
+        "severity",
+        "title",
+        "message",
+        "where",
+        "devices",
+        "evidence",
+        "notes",
+        "help",
+        "file",
+        "grouped_under",
+    }
     assert obj["code"] == "PT0303" and obj["file"] == "lab.pkt" and obj["devices"] == ["SW0", "SW1"]
     assert all(set(e) == {"device", "line", "span", "label"} for e in obj["evidence"])
     assert all(isinstance(x, str) for x in obj["notes"] + obj["help"])

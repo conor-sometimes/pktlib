@@ -119,6 +119,14 @@ def _down(m: Model, p: Port) -> bool:
     return bool(p.device.has_ios and not p.up)
 
 
+def _reported_shut(p: Port, other: Port) -> bool:
+    """A shut port the plain audit reports (so the hopeful run may treat it as up): any router
+    port, and a switch port facing a host. A shut port between two switches may be meant."""
+    if not p.device.has_ios or p.up:
+        return True
+    return p.device.kind == "Router" or not other.device.has_ios
+
+
 def _effective_vlans(m: Model, name: str) -> set[int]:
     d = m.net.device(name)
     vtp = d.vtp
@@ -189,7 +197,7 @@ def _layer2(m: Model, *, hopeful: bool = False) -> None:
             a, b = link.ports
         except PktError:
             continue
-        if not hopeful and (_down(m, a) or _down(m, b)):
+        if (_down(m, a) or _down(m, b)) and not (hopeful and _reported_shut(a, b) and _reported_shut(b, a)):
             continue
         da, db = a.device, b.device
         for d in (da, db):
@@ -425,12 +433,8 @@ def _dhcp(m: Model) -> None:
         assert p.network is not None
         net_ = p.network
         local = any(i.dev == dev and i.iface.ip in net_ for i in m.l3)
-        relayed = any(
-            (r := _starts(ln, "ip", "helper-address")) is not None
-            and (h := _ip(r[0])) is not None
-            and h in owner
-            and owner[h].dev == dev
-            and i.iface.ip in net_
+        relayed = any(  # relayed here, or relayed elsewhere by mistake (reported on that interface)
+            _starts(ln, "ip", "helper-address") is not None and i.iface.ip in net_
             for i in m.l3
             for ln in m.ios[i.dev].body(i.name)
         )
@@ -984,7 +988,9 @@ def _trace(m: Model, tables: dict[str, list[Route]], s: Host, d: Host) -> Stop |
     gw = s.gateway
     gl3 = next((i for i in m.l3 if i.seg == s.seg and i.iface.ip == gw), None)
     if gl3 is None:
-        return Stop("gateway", s.name, f"{s.name} can't reach its gateway {gw}", (s.name,), ("gw", s.name))
+        return Stop(
+            "gateway", s.name, f"{s.name} can't reach its gateway {gw}{_why_cut(m, s)}", (s.name,), ("gw", s.name)
+        )
     here, came = gl3.dev, gl3
     seen = []
     for _ in range(32):
@@ -1045,6 +1051,29 @@ def _trace(m: Model, tables: dict[str, list[Route]], s: Host, d: Host) -> Stop |
     raise Skip
 
 
+def _why_cut(m: Model, h: Host) -> str:
+    """Shut links between switches, and trunks that leave out the host's VLAN, on the host's
+    switches: the likely cut between a host and its gateway."""
+    port = _switch_port(m, h)
+    if port is None:
+        return ""
+    sw, me = port
+    vlan = me.access_vlan(sw.name)
+    bits = []
+    for q in sw.device:
+        peer = q.peer
+        if peer is None or not peer.device.has_ios or peer.device.kind not in SWITCHES:
+            continue
+        if not q.up or not peer.up:
+            off = q if not q.up else peer
+            bits.append(f"{off.device.name}.{off.name} (to {(peer if off is q else q).device.name}) is shut down")
+        elif me.mode(q.name) == "trunk":
+            allowed = me.allowed(q.name)
+            if allowed is not None and vlan not in allowed[0]:
+                bits.append(f"{sw.device.name}.{q.name} (`{allowed[1]}`) leaves out VLAN {vlan}")
+    return f": on its switch, {'; '.join(bits)}" if bits else ""
+
+
 class Skip(Exception):
     pass
 
@@ -1076,6 +1105,7 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
         if h.name in m.hosts:
             h.ip, h.gateway = m.hosts[h.name].ip, m.hosts[h.name].gateway
     found += _gaps(m, mh, list(earlier) + found)
+    found += _odd_hosts(m, mh, [t for t, _d in list(earlier) + found])
     named = {d for _t, devs in list(earlier) + found for d in devs}
     said = " ".join(t for t, _d in list(earlier) + found)
     hosts = sorted((h for h in m.hosts.values() if h.ip is not None and h.name not in m.opaque), key=lambda h: h.name)
@@ -1127,12 +1157,25 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
                 continue
             entry = stops.setdefault(stop.key, (stop, []))
             entry[1].append((s.name, d.name))
+    by_cause: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     for stop, pairs in stops.values():
         text, devs = _say(m, tables, stop, pairs)
         hint = text.split(" reaches it by `")[1].split("`")[0] if " reaches it by `" in text else None
         if hint is not None and f"`{hint}`" in said:
             continue  # the static route it rests on is already reported
-        found.append((text, devs))
+        cause = text.split(" stop there): ", 1)[1] if " stop there): " in text else ""
+        if cause:
+            by_cause.setdefault(cause, []).append((text, devs))
+        else:
+            found.append((text, devs))
+    for cause, items in by_cause.items():  # several routers missing a route for one reason: one finding
+        if len(items) == 1:
+            found.append(items[0])
+            continue
+        names = [t.split(" has no route")[0] for t, _d in items]
+        nets = sorted({t.split(" has no route to ")[1].split(" (pings")[0] for t, _d in items})
+        devs_all = tuple(dict.fromkeys(d for _t, ds in items for d in ds))
+        found.append((f"{', '.join(names)} have no route to {', '.join(nets)}: {cause}", devs_all))
     return found
 
 
@@ -1273,9 +1316,11 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
     # hosts: no gateway though a router is on the segment; no router in the host's VLAN
     routed_segs = {i.seg for i in mh.l3 if i.dev in mh.routers} | set(mh.port_seg.values())
     for h in sorted(mh.hosts.values(), key=lambda h: h.name):
-        if h.dhcp or h.name in m.opaque or h.ip is None:
+        if h.name in m.opaque:
             continue
-        if (
+        if not h.dhcp and h.ip is None:
+            continue
+        if not h.dhcp and (
             h.gateway is None
             and h.seg in routed_segs
             and not any(t.startswith(f"{h.name} has no default gateway") for t in said)
@@ -1290,11 +1335,85 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
             where = _access_port(mh, h)
             out.append(
                 (
-                    f"{h.name}{where or ''} has no router on its segment, though other VLANs on those switches do",
+                    f"{h.name}{where or ''} has no router on its segment, though other VLANs on those switches do"
+                    f"{_why_cut(mh, h)}",
                     (h.name,),
                 )
             )
+            continue
+        # a host left in VLAN 1 where every other host port on its switch has a VLAN of its own
+        at = _switch_port(mh, h)
+        if at is not None and not h.dhcp:
+            sp, me = at
+            if (
+                me.mode(sp.name) != "trunk"
+                and me.access_vlan(sp.name) == 1
+                and not any(_starts(ln, "switchport", "access", "vlan") for ln in me.body(sp.name))
+            ):
+                others = [
+                    me.access_vlan(q.name)
+                    for q in sp.device
+                    if q.name != sp.name and q.link is not None and q.peer is not None and not q.peer.device.has_ios
+                ]
+                vlan_said = any(t.startswith(f"{h.name} is on ") for t in said)  # its VLAN is reported already
+                if others and all(v != 1 for v in others) and not vlan_said:
+                    out.append(
+                        (
+                            f"{h.name} is on {sp.device.name}.{sp.name}, which has no VLAN set (VLAN 1), while every "
+                            f"other host on {sp.device.name} is in a VLAN of its own",
+                            (h.name, sp.device.name),
+                        )
+                    )
     return out
+
+
+def _odd_hosts(m: Model, mh: Model, said: list[str]) -> list[Found]:
+    """A static host whose subnet differs from the other hosts on its LAN, where at least two
+    of them agree, and none of the LAN's router ports says otherwise."""
+    out: list[Found] = []
+    by_seg: dict[object, list[Host]] = defaultdict(list)
+    for h in mh.hosts.values():
+        if h.ip is not None and not h.dhcp and h.name not in m.opaque:
+            by_seg[h.seg].append(h)
+    for seg, hosts in by_seg.items():
+        if len(hosts) < 3:
+            continue
+        nets: dict[Net, list[str]] = defaultdict(list)
+        for h in hosts:
+            assert h.ip is not None
+            nets[h.ip.network].append(h.name)
+        (common, agree), *_ = sorted(nets.items(), key=lambda kv: -len(kv[1]))
+        if len(agree) < 2 or len(nets) == 1:
+            continue
+        routers_here = [i.iface.network for i in mh.l3 if i.seg == seg]
+        for net_, names in nets.items():
+            if net_ == common or len(names) >= len(agree) or net_ in routers_here:
+                continue
+            for name in names:
+                if any(
+                    t.startswith(name) and ("subnet" in t or "more than one" in t or t.startswith(f"{name} is on "))
+                    for t in said
+                ):
+                    continue  # its address, or its VLAN, is reported already
+                out.append(
+                    (
+                        f"{name} is in {net_}, but the other hosts on its LAN ({', '.join(sorted(agree)[:3])}) "
+                        f"are in {common}",
+                        (name,),
+                    )
+                )
+    return out
+
+
+def _switch_port(m: Model, h: Host) -> tuple[Port, Ios] | None:
+    link = m.net.link_at(h.name, h.port)
+    if link is None:
+        return None
+    far = link.other(m.net.device(h.name)[h.port])
+    me = m.ios.get(far.device.name)
+    if me is None or far.device.kind not in SWITCHES or me.routed(far.name):
+        return None
+    return far, me
 
 
 def _same_switches(m: Model, h: Host) -> set[object]:
@@ -1427,6 +1546,27 @@ def _why_missing(
                 f"(no `{want}` under {p.label})",
                 (n,),
             )
+    idle = sorted(
+        n
+        for n, me in m.ios.items()
+        if n != here
+        and not any(p.prefixlen == 0 for p, _l in me.statics)
+        and any(
+            _starts(ln, "default-information", "originate") is not None and "always" not in ln.split()
+            for p in me.runs("ospf")
+            for ln in p.body
+        )
+    )
+    outside = all(  # the missing networks sit only on routers that run no routing protocol
+        not any(i.iface.network.overlaps(n) and any(q.kind in IGPS for q in m.ios[i.dev].procs) for i in m.l3)
+        for n in missing
+    )
+    if idle and kinds and outside and not any(any(r.prefix.prefixlen == 0 for r in t) for t in tables.values()):
+        return (
+            f": no router has a default route; {idle[0]} has `default-information originate` but no default "
+            "of its own to send",
+            (idle[0],),
+        )
     own = [ln for pre, ln in m.ios[here].statics if any(pre.overlaps(_classful(n.network_address)) for n in missing)]
     if own:
         return f"; its {', '.join(f'`{ln}`' for ln in own)} doesn't cover them", ()

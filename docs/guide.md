@@ -173,13 +173,17 @@ error: 1 error, 0 warnings in lab.pkt
 ```
 
 Errors come first, then warnings, then notes (`--hardening`). `--format plain` prints one
-line per finding, `--format json` one JSON object per line with every field. Colour is on
+line per finding, `--format json` one JSON object per line with every field. A finding grouped
+under another (one cause seen on several links) still gets its own line: plain marks it
+`[grouped under CODE: where]`, JSON sets `grouped_under` to the message it's grouped under
+(null otherwise), and the pretty report shows it as an `also:` note. Colour is on
 for a terminal unless `NO_COLOR` is set; `--color always|never` overrides it. `pktlib explain
 PT0303` says more about a code, and [audit-codes.md](audit-codes.md) lists them all. Exit
 codes are as before: 1 if anything was found.
 
 A `Problem` is still its sentence (a `str`), with `code`, `severity` ("error", "warning" or
-"note"), `heading`, `where`, `evidence` (device, line, caret span, label), `notes` and `help`.
+"note"), `heading`, `where`, `evidence` (device, line, caret span, label), `notes`, `help`
+and `folded` (the findings grouped under it).
 When one fault leaves a host without a working gateway (its router port has no address, is
 shut, or is in another VLAN), the host's own gateway finding goes in as a note on that fault
 instead of a line of its own.
@@ -247,6 +251,16 @@ in Packet Tracer; gigabit at both ends is left alone), a router port with no add
 an addressed router port or hosts, a router link or host LAN its router's routing statements
 leave out (shut or misaddressed too), RIP versions that differ across a cable, a host with no
 gateway on a LAN with a router port, and a host in a VLAN no router serves.
+
+Also physical and saved state: a powered-off device others depend on (sorted first), config
+for a port whose module isn't fitted, a host with no network card or on a trunk port, and what
+a reload would do: nothing saved, a startup-config that differs (listed by section), a fault
+only the startup-config has ("After a reload: ..."), a config register other than 0x2102, a
+`boot system` image missing from flash. Routing per router, whatever its links' state: a
+`network` statement matching no interface, EIGRP AS across a cable, two routers with no
+protocol in common, `default-information originate` with no default (or a default nobody
+originates), redistribution into OSPF without `subnets`, RIP auto-summary over a classful
+network that other networks split.
 
 ACLs are read only for those two contradictions. An ACL that denies traffic on purpose (one
 subnet kept from another) is policy the file can't judge, and isn't reported. A shut port with

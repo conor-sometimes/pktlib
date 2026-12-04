@@ -4,6 +4,44 @@
 
 ### Added
 
+- Fifth round of audit checks, from troubleshooting labs:
+  - a powered-off device others depend on (reported first)
+  - config for a port whose module isn't fitted
+  - a host with no network card, a host on a trunk port, a host left in VLAN 1
+  - a `network` statement that matches no interface
+  - EIGRP AS across a cable whatever its addressing
+  - two routers with no routing protocol in common
+  - a default kept to one router; `default-information originate` with no default is a
+    hardening note (it sends nothing), named as the cause when no router has a default
+  - redistribution into OSPF without `subnets`
+  - a switch's management SVI shut
+  - RIP auto-summary over a split classful network
+  - DHCP clients in a VLAN no router serves
+  - the shut uplink or pruned trunk that cuts a host off
+- One finding per cause: a host's wrong address (a duplicate, a cable in two subnets, a gateway
+  outside it) is one error with the rest as notes; a device that differs from every neighbour
+  (VTP domain, native VLAN, K-values, ...) is one error, not one per link; routers missing a
+  route for one reason are one finding. VTP findings show the VTP settings as evidence.
+  Where a setting has a right value (RIP version 2) the routers with the wrong one are blamed
+  and named in the help, never picked by a vote; elsewhere the odd one out is picked only when
+  its neighbours agree with each other, or each link stands on its own. Grouped findings stay
+  in `Problem.folded`, and `--format plain` and `--format json` list each of them too (plain
+  marks it `[grouped under CODE: where]`, JSON gives `grouped_under`), so no fault is lost.
+- RIP version 1 over a split classful network is its own finding (PT0604, "always summarises
+  at the classful boundary", help `version 2`), not "no `no auto-summary`". A network counts as
+  split only when the cabling joins its pieces through other networks (whatever those links'
+  addressing or state); routers sharing a subnet of
+  it are one piece whatever their masks or `network` statements say.
+- The cable-level EIGRP AS finding (PT0803) no longer repeats PT0801 on a link both ends
+  already cover.
+- A host whose subnet differs from the other hosts on its LAN; OSPF area across a cable even
+  when the addresses are broken.
+- Saved config: a configured device with nothing saved, a startup-config that differs from the
+  running-config, a fault that only the startup-config has ("After a reload: ..."), a config
+  register other than 0x2102, a `boot system` image that isn't in flash.
+  These run on files saved by Packet Tracer 8.2 only: older releases may store the saved config
+  differently, and that has not been checked.
+
 - `pktlib audit` prints findings like rustc: `error[PT0303]: title`, the location, the config
   lines with carets under the bad token, `= note:` and `= help:` lines, errors first, and a
   summary line. Colour on a terminal (`--color auto|always|never`, `NO_COLOR`);

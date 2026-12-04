@@ -1,7 +1,10 @@
 """pktlib.audit and `pktlib audit`: problems are lines of text that know their devices."""
 
+import json
 import subprocess
 import sys
+
+import pytest
 
 import pktlib
 from pktlib import Problem, audit
@@ -827,16 +830,14 @@ def test_the_campus_base_audits_clean():
 
 
 def test_a_default_route_not_given_to_ospf():
+    """The router that keeps the default to itself is named; the routers without a way out
+    follow from it and aren't listed again."""
     net = campus_net()
     edit(net.device("R2"), " default-information originate")
-    found_ = audit(net)
-    assert sorted(p.split(" has no route")[0] for p in found_) == ["R1", "R3"]  # both of R2's neighbours
-    p = next(p for p in found_ if p.startswith("R1"))
-    assert p.startswith("R1 has no route to 198.51.100.0/24")
-    assert p.endswith(
-        "R2 reaches it by `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't put that route into OSPF "
-        "(no `default-information originate` under `router ospf 1`)"
-    )
+    assert audit(net) == [
+        "R2 has `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't originate it into OSPF (no "
+        "`default-information originate`), and no other OSPF router has a default"
+    ]
 
 
 def test_a_route_back_that_misses_the_lans():
@@ -1186,3 +1187,363 @@ def test_a_host_in_a_vlan_no_router_serves():
         net,
         "PC3 on SW1.FastEthernet0/3 in VLAN 30 has no router on its segment, though other VLANs on those switches do",
     )
+
+
+# ---- fifth round: checks from troubleshooting labs the audit hadn't seen
+
+
+def test_a_network_statement_that_matches_no_interface():
+    net = routing_net()
+    net.device("R2").config(["router rip", " network 192.16.20.0"])
+    assert found(net, "R2: `network 192.16.20.0` under `router rip` matches none of R2's interfaces")
+
+
+def test_eigrp_as_across_a_cable_even_unaddressed(net):
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/1"].address, b["g0/1"].address = "10.1.0.1/24", "10.2.0.1/24"
+    a.config(["router eigrp 10", " network 10.1.0.0 0.0.0.255"])
+    b.config(["router eigrp 20", " network 10.2.0.0 0.0.0.255"])
+    assert found(net, "EIGRP AS differs across the cable A.GigabitEthernet0/0 to B.GigabitEthernet0/0")
+    assert found(net, "once the link is addressed")
+
+
+def test_two_routers_with_no_protocol_in_common(net):
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a.config(["router rip", " version 2", " network 10.0.0.0"])
+    b.config(["router eigrp 1", " network 10.0.0.0 0.0.0.3"])
+    assert found(net, "A.GigabitEthernet0/0 runs RIP towards B, which runs only EIGRP: they share no routing protocol")
+
+
+def test_default_information_originate_with_no_default():
+    net = campus_net()
+    edit(net.device("R2"), "ip route 0.0.0.0 0.0.0.0 10.0.99.2", None)
+    # harmless by itself (it sends nothing): a hardening note, not a fault
+    assert not found(net, "R2: `default-information originate`")
+    (p,) = [p for p in audit(net, hardening=True) if p.code == "PT0517"]
+    assert p.severity == "note" and p.startswith("R2: `default-information originate` under `router ospf 1`")
+    # what breaks is that nobody has a default: the routers without one say so, naming R2
+    assert found(net, "no router has a default route; R2 has `default-information originate` but no default")
+
+
+def test_a_default_route_that_stays_on_its_router_names_the_router():
+    net = campus_net()
+    edit(net.device("R2"), " default-information originate")
+    assert found(net, "R2 has `ip route 0.0.0.0 0.0.0.0 10.0.99.2` but doesn't originate it into OSPF")
+
+
+def test_redistribution_into_ospf_without_subnets():
+    net = routing_net()
+    edit(net.device("R3"), " redistribute rip subnets", " redistribute rip")
+    assert found(net, "R3: `redistribute rip` under `router ospf 1` has no `subnets`, so subnets such as")
+
+
+def test_a_host_in_a_vlan_that_exists_only_on_its_switch():
+    """DHCP clients count too: a port in a VLAN created on the access switch alone."""
+    net = campus_net()
+    net.device("ASW").config(["interface fa0/2", " switchport access vlan 121"])  # creates VLAN 121 there
+    assert found(net, "PC3 on ASW.FastEthernet0/2 in VLAN 121 has no router on its segment")
+
+
+def test_a_host_cut_off_by_a_shut_uplink_and_a_pruned_trunk():
+    """Two switches each joined to the router's switch and to each other: shut one uplink and
+    prune the host's VLAN from the cross link, and the host has no path to its gateway."""
+    net = switching_net()
+    sw1, sw2 = net.device("SW1"), net.device("SW2")
+    sw1["fa0/24"].connect(sw2["fa0/24"])
+    for s in (sw1, sw2):
+        s.config(["interface fa0/24", " switchport mode trunk", " switchport trunk native vlan 99"])
+    assert audit(net) == []
+    sw2.config(["interface fa0/1", " shutdown", "interface fa0/24", " switchport trunk allowed vlan 10,99"])
+    assert found(net, "PC2 on SW2.FastEthernet0/2 in VLAN 20 has no router on its segment")
+    assert found(net, "SW2.FastEthernet0/1 (to SW0) is shut down")
+
+
+def test_a_host_left_in_vlan_1():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    for n, port in ((3, "fa0/3"), (4, "fa0/4")):
+        net.pc(f"P{n}", ip=f"192.168.10.{n}/24", gateway="192.168.10.1")["fa0"].connect(sw1[port])
+    sw1.config(["interface fa0/3", " switchport mode access", " switchport access vlan 10"])
+    # its gateway's VLAN says which VLAN it should be in
+    assert found(net, "P4 is on SW1.FastEthernet0/4 in VLAN 1, but its gateway 192.168.10.1")
+
+
+def test_a_powered_off_router_comes_first():
+    net = routing_net()
+    net.device("R4").engine.find("POWER").text = "false"
+    found_ = audit(net)
+    assert found_[0] == "R4 is powered off, and it is the gateway of PC1: nothing passes through it"
+
+
+def test_config_for_a_port_with_no_module(net):
+    r = net.router("R", "2911")
+    r.running_config = [*r.running_config[:-1], "interface Serial0/0/0", " ip address 10.0.0.1 255.255.255.252", "end"]
+    assert found(net, "R has no Serial0/0/0 (no module fitted for it), but its config has `interface Serial0/0/0`")
+
+
+def test_a_host_with_no_network_card_and_a_host_on_a_trunk():
+    net = switching_net()
+    pc = net.pc("NONIC")
+    for slot in pc.slots:
+        if slot.removable and slot.module is not None and slot.model and "NM" in slot.model:
+            pc.remove_module(slot.path)
+    if any(p.type.startswith("eCopper") for p in pc):
+        pytest.skip("the PC template's NIC can't be removed here")
+    assert found(net, "NONIC has no network card")
+
+
+def test_a_host_on_a_trunk_port():
+    net = switching_net()
+    net.device("SW1").config(["interface fa0/2", " switchport mode trunk"])
+    assert found(net, "PC1 is cabled to SW1.FastEthernet0/2, which is a trunk")
+
+
+def test_a_shut_management_interface():
+    net = campus_net()
+    asw = net.device("ASW")
+    asw.config(
+        ["interface vlan 99", " ip address 10.10.99.3 255.255.255.0", " shutdown", "ip default-gateway 10.10.99.1"]
+    )
+    assert found(net, "ASW.Vlan99 (10.10.99.3/24), its management interface, is shut down")
+
+
+def test_rip_auto_summary_over_a_split_network(net):
+    """172.16.1.0/24 and 172.16.2.0/24 on routers joined by a 10.0.0.0 link: the classful
+    172.16.0.0/16 is split, and auto-summary advertises all of it from both."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0"])
+    assert found(net, "172.16.0.0/16 is split by other networks (")
+    for r in (a, b):
+        r.config(["router rip", " no auto-summary"])
+    assert not found(net, "is split by other networks")
+
+
+def test_nothing_saved_and_a_startup_config_that_brings_a_fault_back():
+    net = routing_net()
+    r1 = net.device("R1")
+    start = r1.engine.find("STARTUPCONFIG")
+    for line in list(start):
+        start.remove(line)
+    assert found(net, "R1 has nothing saved: a reload loses its whole config")
+    net = routing_net()
+    r1 = net.device("R1")
+    import xml.etree.ElementTree as ET
+
+    start = r1.engine.find("STARTUPCONFIG")
+    old = [ln.text for ln in start]
+    for line in list(start):
+        start.remove(line)
+    for text in old:
+        if text != " network 10.0.0.0":
+            ET.SubElement(start, "LINE").text = text
+    assert found(net, "R1's startup-config differs from its running-config (running only: `network 10.0.0.0`")
+    assert found(net, "After a reload: R1 and R2 both run RIP")
+
+
+def test_a_config_register_that_skips_the_startup_config():
+    net = routing_net()
+    net.device("R1").engine.find("CONFIG_REGISTER").text = str(0x2142)
+    assert found(net, "R1's config register is 0x2142, not 0x2102: 0x2142 ignores the startup-config at boot")
+
+
+def test_rip_auto_summary_with_two_routers_sharing_one_subnet_of_the_major(net):
+    """Found by a held-out lab: two routers on one /30 of 200.100.4.0/24 (and one of them with
+    `no auto-summary`) were called a split network. They share a subnet, so it isn't split."""
+    a, b = net.router("Tuam", "2911"), net.router("Athlone", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "200.100.4.1/30", "200.100.4.2/30"
+    a["g0/1"].address, b["g0/1"].address = "200.100.4.65/26", "10.9.9.1/24"
+    a.config(["router rip", " version 2", " network 200.100.4.0"])
+    b.config(["router rip", " version 2", " network 200.100.4.0", " network 10.0.0.0", " no auto-summary"])
+    assert not found(net, "is split by other networks")
+
+
+def test_rip_version_1_over_a_split_network_says_version_1_not_auto_summary(net):
+    """Found by a held-out lab: a v1 router with `no auto-summary` was told it lacked `no
+    auto-summary`. Version 1 always summarises, so the finding names version 1 and asks for
+    `version 2`."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    a.config(["router rip", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
+    b.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
+    text = "\n".join(audit(net))
+    assert "172.16.0.0/16 is split by other networks (A | B), and A run RIP version 1, which always summarises" in text
+    assert "no `no auto-summary`" not in text
+    p = next(p for p in audit(net) if "run RIP version 1" in p)
+    assert p.code == "PT0604"
+    assert any("version 2" in h for h in p.help)
+
+
+def test_rip_split_needs_another_network_between_the_pieces(net):
+    """Two routers whose shared /30 of the major network has mismatched masks (or isn't in a
+    `network` statement) still sit on one piece; and pieces nothing else connects aren't split
+    "by other networks"."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "172.16.0.1/30", "172.16.0.2/29"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    a["g0/2"].address, b["g0/2"].address = "192.168.1.1/24", "192.168.2.1/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0"])
+    assert not found(net, "is split by other networks")
+
+
+def test_rip_split_pieces_with_nothing_between_them_are_not_split(net):
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    a["g0/0"].address, b["g0/0"].address = "10.1.0.1/24", "10.2.0.1/24"
+    for r in (a, b):
+        r.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0"])
+    assert not found(net, "is split by other networks")
+
+
+def test_rip_split_is_judged_by_cabling_when_the_links_between_are_broken(net):
+    """Found by a held-out lab: A - B - C - D - E on serials in 200.100.x, 172.20.1.0/24 on A
+    and 172.20.2.0/24 on E, with the A-B and D-E links misaddressed. The split stands: the
+    cables join the pieces only through other networks."""
+    r = [net.router(n, "1841+WIC-2T") for n in "ABCDE"]
+    addrs = [
+        ("200.100.1.1/30", "200.100.1.6/30"),
+        ("200.100.2.1/30", "200.100.2.2/30"),
+        ("200.100.3.1/30", "200.100.3.2/30"),
+        ("200.100.4.1/30", "200.100.4.9/30"),
+    ]
+    for k, (x, y) in enumerate(addrs):
+        r[k]["s0/0/1"].connect(r[k + 1]["s0/0/0"])
+        r[k]["s0/0/1"].address, r[k + 1]["s0/0/0"].address = x, y
+    r[0]["fa0/0"].address, r[4]["fa0/0"].address = "172.20.1.1/24", "172.20.2.1/24"
+    r[0].config(["router rip", " version 2", " network 200.100.1.0", " network 172.20.0.0"])
+    for k in (1, 2, 3):
+        r[k].config(
+            ["router rip", " version 2", f" network 200.100.{k}.0", f" network 200.100.{k + 1}.0", " no auto-summary"]
+        )
+    r[4].config(["router rip", " network 200.100.4.0", " network 172.20.0.0"])
+    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and A run RIP with auto-summary on")
+    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and E run RIP version 1")
+
+
+# ---- one finding per cause
+
+
+def test_one_wrong_host_address_is_one_error_with_notes():
+    """A host given its neighbour's address in another subnet: duplicate, cable in two
+    subnets, gateway outside: one error, the rest as notes."""
+    net = routing_net()
+    pc0 = net.device("PC0")
+    pc0.set_ip("192.168.4.10/24")  # PC1's address, behind R1, keeping its old gateway (a file can)
+    pc0.engine.find("GATEWAY").text = "192.168.1.1"
+    found_ = [p for p in audit(net) if "PC0" in p.devices]
+    assert [p.code for p in found_] == ["PT0104"]
+    assert any(n.startswith("also: ") and "in different subnets" in n for n in found_[0].notes)
+
+
+def test_a_switch_that_differs_from_every_neighbour_is_one_error():
+    net = switching_net()
+    net.device("SW0").config(["vtp domain OTHER"])
+    (p,) = [p for p in audit(net) if p.code == "PT0312"]
+    assert p.notes[0] == "SW0 differs from all 2 of its neighbours here"
+    assert any(n.startswith("also: VTP domain mismatch") for n in p.notes)
+    vtp = [(e.device, e.line) for e in p.evidence]
+    assert ("SW0", "vtp domain OTHER") in vtp and ("SW1", "vtp domain LAB") in vtp
+
+
+def rip_chain(versions):
+    """Routers in a line over /30s, each with a /24 LAN, RIP with the given versions."""
+    net = pktlib.new(seed=11)
+    names = [chr(ord("A") + k) for k in range(len(versions))]
+    r = [net.router(n, "2911") for n in names]
+    for k in range(len(r) - 1):
+        r[k]["g0/1"].connect(r[k + 1]["g0/0"])
+        r[k]["g0/1"].address, r[k + 1]["g0/0"].address = f"10.0.{k}.1/30", f"10.0.{k}.2/30"
+    for k, (router, v) in enumerate(zip(r, versions, strict=True)):
+        router["g0/2"].address = f"192.168.{k}.1/24"
+        version = [" version 2"] if v == 2 else []
+        router.config(["router rip", *version, " network 10.0.0.0", f" network 192.168.{k}.0", " no auto-summary"])
+    return net
+
+
+def test_rip_version_blames_the_version_1_routers_not_the_odd_one_out():
+    """Found by a held-out lab: A (v1) - B (v2) - C (v1). A vote blamed B, the one router
+    that's right. Version 2 is the right value, so A and C are the culprits."""
+    net = rip_chain([1, 2, 1])
+    (p,) = [p for p in audit(net) if p.code == "PT0601"]
+    assert p.devices == ("A", "C")
+    assert p.help == ["on A, C: router rip / version 2"]
+    assert not any("B differs" in n for n in p.notes)
+    assert len(p.folded) == 1 and "C runs version 1" in p.folded[0]
+
+
+def test_one_rip_version_1_router_is_named_in_the_help():
+    net = rip_chain([2, 1])
+    (p,) = [p for p in audit(net) if p.code == "PT0601"]
+    assert p.devices == ("B",) and p.help == ["on B: router rip / version 2"]
+
+
+def test_no_vote_when_the_neighbours_disagree_with_each_other():
+    """A (AS 1) - B (AS 2) - C (AS 3): no clear odd one out, so each link is its own finding."""
+    net = pktlib.new(seed=12)
+    a, b, c = (net.router(n, "2911") for n in "ABC")
+    a["g0/1"].connect(b["g0/0"])
+    b["g0/1"].connect(c["g0/0"])
+    a["g0/1"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    b["g0/1"].address, c["g0/0"].address = "10.0.1.1/30", "10.0.1.2/30"
+    for r, asn in ((a, 1), (b, 2), (c, 3)):
+        r.config([f"router eigrp {asn}", " network 10.0.0.0"])
+    ps = [p for p in audit(net) if p.code in ("PT0801", "PT0803")]
+    assert len(ps) == 2 and not any(p.folded for p in ps)
+    net = pktlib.new(seed=12)
+    a, b, c = (net.router(n, "2911") for n in "ABC")
+    a["g0/1"].connect(b["g0/0"])
+    b["g0/1"].connect(c["g0/0"])
+    a["g0/1"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    b["g0/1"].address, c["g0/0"].address = "10.0.1.1/30", "10.0.1.2/30"
+    for r, asn in ((a, 1), (b, 2), (c, 1)):
+        r.config([f"router eigrp {asn}", " network 10.0.0.0"])
+    (p,) = [p for p in audit(net) if p.code in ("PT0801", "PT0803")]
+    assert p.notes[0] == "B differs from all 2 of its neighbours here" and len(p.folded) == 1
+
+
+def test_plain_and_json_list_every_grouped_fault():
+    from pktlib._diag import render_json, render_plain
+
+    net = rip_chain([1, 2, 1])
+    ps = audit(net)
+    under = sum(len(p.folded) for p in ps)
+    assert under >= 1
+    plain = render_plain(ps, "lab.pkt")
+    rows = [ln for ln in plain.splitlines() if ln.startswith("  x ")]
+    assert len(rows) == len(ps) + under
+    assert any("C runs version 1" in ln and "[grouped under PT0601:" in ln for ln in rows)
+    assert plain.splitlines()[-1] == f"{len(ps) + under} problem(s) in lab.pkt ({len(ps)} after grouping)"
+    objs = [json.loads(ln) for ln in render_json(ps, "lab.pkt").splitlines()]
+    assert len(objs) == len(ps) + under
+    grouped = [o for o in objs if o["grouped_under"]]
+    assert len(grouped) == under and all(o["evidence"] for o in grouped if o["code"] == "PT0601")
+
+
+def test_a_host_whose_subnet_differs_from_the_rest_of_its_lan():
+    net = switching_net()
+    sw1 = net.device("SW1")
+    for port in ("fa0/3", "fa0/4", "fa0/5"):
+        sw1.config([f"interface {port}", " switchport mode access", " switchport access vlan 10"])
+    net.pc("P3", ip="192.168.10.3/24", gateway="192.168.10.1")["fa0"].connect(sw1["fa0/3"])
+    net.pc("P4", ip="192.168.10.4/24", gateway="192.168.10.1")["fa0"].connect(sw1["fa0/4"])
+    net.pc("P5", ip="192.168.11.5/24")["fa0"].connect(sw1["fa0/5"])
+    assert found(net, "P5 is in 192.168.11.0/24, but the other hosts on its LAN (P3, P4, PC1) are in 192.168.10.0/24")
+
+
+def test_ospf_area_across_a_cable_with_broken_addresses():
+    net = routing_net()
+    r5 = net.device("R5")
+    edit(r5, " ip address 10.0.35.2 255.255.255.0", " ip address 10.0.53.2 255.255.255.0")
+    edit(r5, " network 10.0.35.0 0.0.0.255 area 10", " network 10.0.53.0 0.0.0.255 area 0")
+    assert found(net, "OSPF area differs across the cable R3.FastEthernet0/0 to R5.FastEthernet0/0")
