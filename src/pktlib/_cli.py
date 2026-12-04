@@ -32,9 +32,25 @@ from ._model import Network, load
 from .activity import Activity, activity_from_xml
 
 
+def _can_print(text: str) -> bool:
+    """Whether stdout can encode `text` (a Windows console is often cp1252, not UTF-8)."""
+    try:
+        text.encode(sys.stdout.encoding or "ascii")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
 def _out(path: str | None, data: bytes | str) -> None:
     if path is None:
-        sys.stdout.write(data if isinstance(data, str) else data.decode("utf-8", "replace"))
+        text = data if isinstance(data, str) else data.decode("utf-8", "replace")
+        try:
+            sys.stdout.write(text)
+        except UnicodeEncodeError:  # never stop on a character the console can't show
+            sys.stdout.flush()
+            enc = sys.stdout.encoding or "ascii"
+            sys.stdout.buffer.write(text.encode(enc, "replace"))
+            sys.stdout.flush()
     elif isinstance(data, str):
         Path(path).write_text(data, encoding="utf-8")
     else:
@@ -155,7 +171,7 @@ def _audit_files(paths: list[str], *, hardening: bool = False, fmt: str = "prett
         elif fmt == "plain":
             _out(None, render_plain(found, path))
         else:
-            _out(None, render_pretty(found, path, colour=_colour(color)))
+            _out(None, render_pretty(found, path, colour=_colour(color), ascii_only=not _can_print("⇄")))
         bad += bool(found)
     if len(paths) > 1:
         _out(None, f"{len(paths) - bad} of {len(paths)} files clean\n")

@@ -263,7 +263,25 @@ def width() -> int:
     return max(60, shutil.get_terminal_size((100, 24)).columns)
 
 
-def render_pretty(problems: Sequence[Problem], path: str, *, colour: bool = False, cols: int | None = None) -> str:
+_ASCII = {"\u21c4": "<->", "\u2192": "->"}  # the link arrow, an arrow
+
+
+def to_ascii(text: str) -> str:
+    """ASCII stand-ins for the few non-ASCII characters the report uses; anything else
+    (a device name in another script) becomes '?'."""
+    for k, v in _ASCII.items():
+        text = text.replace(k, v)
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+def render_pretty(
+    problems: Sequence[Problem], path: str, *, colour: bool = False, cols: int | None = None, ascii_only: bool = False
+) -> str:
+    out = _render_pretty(problems, path, colour=colour, cols=cols)
+    return to_ascii(out) if ascii_only else out
+
+
+def _render_pretty(problems: Sequence[Problem], path: str, *, colour: bool, cols: int | None) -> str:
     cols = cols or width()
     blocks_: list[str] = []
     for p in sorted(problems, key=lambda p: SEVERITY_ORDER[p.severity]):
@@ -313,13 +331,13 @@ def _wrap(s: str, cols: int, indent: int, *, raw_len: int) -> list[str]:
 
 def render_plain(problems: Sequence[Problem], path: str) -> str:
     if not problems:
-        return f"{path}: nothing found\n"
+        return to_ascii(f"{path}: nothing found\n")
     lines = "".join(f"  x {p}\n" for p in problems)
-    return f"{lines}{len(problems)} problem(s) in {path}\n"
+    return to_ascii(f"{lines}{len(problems)} problem(s) in {path}\n")
 
 
 def render_json(problems: Sequence[Problem], path: str) -> str:
-    return "".join(json.dumps(p.as_dict() | {"file": path}, ensure_ascii=False) + "\n" for p in problems)
+    return "".join(json.dumps(p.as_dict() | {"file": path}) + "\n" for p in problems)  # escaped: any console
 
 
 __all__ = ["CONSEQUENCES", "Evidence", "annotate", "classify", "fold", "render_json", "render_plain", "render_pretty"]

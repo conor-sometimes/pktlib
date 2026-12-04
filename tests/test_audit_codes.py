@@ -223,3 +223,21 @@ def test_cli_formats_colour_and_explain(tmp_path):
     explained = run("explain", "pt0303")
     assert explained.returncode == 0 and explained.stdout.startswith("PT0303: native VLAN mismatch on a trunk")
     assert run("explain", "PT9999").returncode == 1
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
+def test_cli_on_a_console_that_isnt_utf8(tmp_path, encoding):
+    """A Windows console is cp1252: the link arrow and friends fall back to ASCII, and nothing
+    stops on a character the console can't show (CI on Windows, 5 Dec 2026)."""
+    net = switching_net()
+    edit(net.device("SW1"), " switchport trunk native vlan 99")
+    f = tmp_path / "lab.pkt"
+    net.save(f)
+    env = os.environ | {"PYTHONIOENCODING": encoding}
+    for args in (["audit", str(f)], ["audit", "--format", "plain", str(f)], ["audit", "--format", "json", str(f)]):
+        run = subprocess.run([sys.executable, "-m", "pktlib", *args], capture_output=True, env=env)
+        assert run.returncode == 1, run.stderr
+        out = run.stdout.decode("ascii")  # pure ASCII whatever the format
+        assert "PT0303" in out or "Native VLAN mismatch" in out
+    pretty = subprocess.run([sys.executable, "-m", "pktlib", "audit", str(f)], capture_output=True, env=env)
+    assert "SW0 Fa0/1 <-> SW1 Fa0/1" in pretty.stdout.decode("ascii")
