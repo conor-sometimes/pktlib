@@ -120,7 +120,10 @@ def test_solar_system_is_clean_apart_from_pluto(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     runpy.run_path(str(example("solar_system.py")), run_name="__main__")
     net = pktlib.load(tmp_path / "solar_system.pkt")
-    assert audit(net) == ["PLUTO's gateway 10.9.0.1 isn't any router's address"]
+    assert sorted(audit(net)) == [
+        "PLUTO has IP settings (10.9.0.10/24) but no cable",
+        "PLUTO's gateway 10.9.0.1 isn't any router's address",
+    ]
     assert len([d for d in net.devices if d.kind == "Router"]) == 9  # 8 planets + mission control
 
 

@@ -18,6 +18,21 @@
   - RIP auto-summary over a split classful network
   - DHCP clients in a VLAN no router serves
   - the shut uplink or pruned trunk that cuts a host off
+- Sixth round of audit checks, for faults stacked labs hide behind others:
+  - a host on a VLAN 1 port whose address is another VLAN's subnet (PT0327), said whatever else
+    is wrong on its segment
+  - a host mask (/30 or narrower) that leaves no one to talk to (PT1009)
+  - a host with IP settings but no cable (PT1010)
+  - a router with no serial card whose routing points at another router's uncabled serial port
+    (PT0210)
+  - `eigrp stub` on a router other EIGRP routers reach the network through (PT0804); a
+    dual-homed branch stub is left alone
+  - both ends of a serial link on one mask wider than /30 where the other serial links are /30
+    (PT0111)
+  - an OSPF area mismatch where one end of the cable has no address in the link's subnet yet
+- RIP auto-summary over a split network names every router lacking `no auto-summary`, version 1
+  or 2; a version 1 router with `no auto-summary` is left to the version mismatch unless every
+  router runs version 1.
 - One finding per cause: a host's wrong address (a duplicate, a cable in two subnets, a gateway
   outside it) is one error with the rest as notes; a device that differs from every neighbour
   (VTP domain, native VLAN, K-values, ...) is one error, not one per link; routers missing a

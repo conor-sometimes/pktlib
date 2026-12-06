@@ -123,6 +123,7 @@ SAMPLES = {
     "PT0603": "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP with auto-summary on (no `no auto-summary`), so each advertises the whole of it",
     "PT0604": "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP version 1, which always summarises at the classful boundary, so each advertises the whole of it",
     "PT0325": "ASW.Vlan99 (10.10.99.3/24), its management interface, is shut down, so ASW can't be reached (`ip default-gateway 10.10.99.1` is in its subnet)",
+    "PT0327": "P4 is on SW1.FastEthernet0/4, which has no VLAN set (VLAN 1), but its address 192.168.10.14 is in 192.168.10.0/24, VLAN 10's subnet",
     "PT0326": "P4 is on SW1.FastEthernet0/4, which has no VLAN set (VLAN 1), while every other host on SW1 is in a VLAN of its own",
     "PT1006": "NONIC has no network card (no Ethernet port), so it can't be cabled",
     "PT1007": "PC1 is cabled to SW1.FastEthernet0/2, which is a trunk; a host needs an access port in its VLAN",
@@ -131,6 +132,11 @@ SAMPLES = {
     "PT1403": "R1's config register is 0x2142, not 0x2102: 0x2142 ignores the startup-config at boot (`config-register 0x2102`)",
     "PT1405": "R1: `boot system flash:c2900-old.bin` names c2900-old.bin, which isn't in flash",
     "PT0709": "OSPF area differs across the cable R3.FastEthernet0/0 to R5.FastEthernet0/0: R3 has it in area 10, R5 in area 0 (and the two ends aren't in one subnet yet)",
+    "PT1009": "PC1's mask 255.255.255.252 (/30) leaves room for only 192.168.1.9 besides itself, and no device in the file has that address, so it can't reach anything",
+    "PT1010": "PC2 has IP settings (192.168.10.12/24) but no cable; the rest of 192.168.10.0/24 is cabled to SW",
+    "PT0210": "R2 has no serial port (no serial card in its empty slots), but `network 172.30.0.0` under `router rip` matches none of its interfaces and covers R1.Serial0/0/1 (172.30.2.1/30), which has no cable",
+    "PT0111": "R1.Serial0/0/0 (10.0.0.1/24) and R2.Serial0/0/0 (10.0.0.1/24) are both /24 on a serial link, where 3 of the file's other 4 addressed serial ports are /30",
+    "PT0804": "R2 has `eigrp stub` under `router eigrp 1`, but it sits between EIGRP routers: R3 reaches the rest only through it, and a stub doesn't pass on routes it learns",
     "PT1008": "P5 is in 192.168.11.0/24, but the other hosts on its LAN (P3, P4, PC1) are in 192.168.10.0/24",
 }
 

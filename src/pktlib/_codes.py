@@ -1171,6 +1171,64 @@ CODES: list[Code] = [
         "The config names an interface that only exists with a module the device doesn't have.",
     ),
     Code(
+        "PT0210",
+        "links and cables",
+        "error",
+        "a router missing the serial card its link needs",
+        rf"^(?P<dev>{DEV}) has no serial port \(no serial card in its empty slots\), but `(?P<line>network [^`]*)` under `(?P<proc>[^`]+)`",
+        "",
+        (),
+        (
+            "its routing points at a serial link, and another router's serial port in that network waits with no "
+            "cable: the card, and the cable with it, are missing",
+        ),
+        (
+            "on {dev}: `copy run start`, power off, fit a serial card (HWIC-2T or WIC-2T), power on, cable it to "
+            "the waiting serial port and give the new port its address",
+        ),
+        "A router with empty slots and no serial port, whose routing statement covers another router's uncabled serial port.",
+    ),
+    Code(
+        "PT1010",
+        "hosts and gateways",
+        "warning",
+        "a host with IP settings but no cable",
+        rf"^(?P<host>{DEV}) has IP settings \((?P<addr>\S+)\) but no cable",
+        "",
+        (),
+        (
+            "it was set up to be on a LAN, but nothing connects it (look for a free port of the right kind on its switch)",
+        ),
+        ("cable {host} to a free port on its LAN's switch, in the right VLAN",),
+        "A PC, server or printer has an address but no cable.",
+    ),
+    Code(
+        "PT0111",
+        "addressing",
+        "warning",
+        "a serial link wider than the file's other serial links",
+        rf"^{_p()} \((?P<addr>\S+)\) and {_p('2')} \((?P<addr2>\S+)\) are both /(?P<len>\d+) on a serial link",
+        "",
+        (),
+        ("a point-to-point link needs two addresses; the other serial links are /30, so this one was meant to be too",),
+        ("on {dev} and {dev2}: give the link a /30 (255.255.255.252), one address at each end",),
+        "Both ends of a serial cable share a mask wider than /30 while the file's other serial links are /30.",
+    ),
+    Code(
+        "PT0804",
+        "EIGRP",
+        "error",
+        "eigrp stub on a router others reach the network through",
+        rf"^(?P<dev>{DEV}) has `(?P<line>eigrp stub[^`]*)` under `(?P<proc>[^`]+)`, but it sits between EIGRP routers",
+        "",
+        (),
+        (
+            "a stub router advertises only its own networks, so routers behind it learn nothing beyond it, and nothing learns theirs",
+        ),
+        ("on {dev}: {proc} / no {line}",),
+        "`eigrp stub` on a router that other EIGRP routers depend on to reach the rest.",
+    ),
+    Code(
         "PT0515",
         "routing (any protocol) and static routes",
         "warning",
@@ -1247,7 +1305,7 @@ CODES: list[Code] = [
         "RIP",
         "warning",
         "RIP auto-summary over a split classful network",
-        r"^(?P<major>\S+) is split by other networks .* run RIP with auto-summary on",
+        r"^(?P<major>\S+) is split by other networks .* runs? RIP with auto-summary on",
         "",
         (),
         ("each router advertises the whole classful network, so routes to the far subnets get confused",),
@@ -1259,7 +1317,7 @@ CODES: list[Code] = [
         "RIP",
         "warning",
         "RIP version 1 over a split classful network",
-        r"^(?P<major>\S+) is split by other networks .* run RIP version 1, which always summarises",
+        r"^(?P<major>\S+) is split by other networks .* runs? RIP version 1, which always summarises",
         "",
         (),
         (
@@ -1280,6 +1338,24 @@ CODES: list[Code] = [
         ("the switch can't be reached for management",),
         ("on {dev}: interface {port} / no shutdown",),
         "The SVI in the subnet of a switch's default gateway is shut down.",
+    ),
+    Code(
+        "PT0327",
+        "switching, VLANs and VTP",
+        "error",
+        "a host in VLAN 1 with another VLAN's address",
+        rf"^(?P<host>{DEV}) is on {_p()}, which has no VLAN set \(VLAN 1\), but its address (?P<addr>\S+) is in (?P<net>\S+), VLAN (?P<vlan>\d+)'s subnet",
+        "VLAN 1",
+        ("switchport access vlan",),
+        (
+            "its address belongs to that VLAN (a router sub-interface, a VLAN interface or other hosts are in it), "
+            "but the port puts it in VLAN 1, where nothing has that subnet",
+        ),
+        (
+            "move {host}'s cable to a port in VLAN {vlan}, or on {dev}: interface {port} / switchport mode access / "
+            "switchport access vlan {vlan}",
+        ),
+        "A host plugged into a port left in VLAN 1, though its address is in another VLAN's subnet.",
     ),
     Code(
         "PT0326",
@@ -1376,6 +1452,18 @@ CODES: list[Code] = [
         ("once the addressing is fixed, the routers still won't become neighbours",),
         ("put the link in one area on both routers' network statements",),
         "Both ends of a cable run OSPF on it in different areas (reported even when the addresses are wrong too).",
+    ),
+    Code(
+        "PT1009",
+        "hosts and gateways",
+        "error",
+        "a host mask that leaves no room for a neighbour",
+        rf"^(?P<host>{DEV})'s mask (?P<mask>\S+) \(/(?P<len>\d+)\) leaves ",
+        "",
+        (),
+        ("a /30 holds two addresses; with nobody at the other one, the host can't reach its gateway or anyone else",),
+        ("on {host}: Desktop > IP Configuration, the LAN's mask (usually 255.255.255.0) and its gateway",),
+        "A static host with a /30 or narrower mask, no gateway inside it, and nobody at the other address.",
     ),
     Code(
         "PT1008",

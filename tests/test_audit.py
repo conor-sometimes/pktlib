@@ -1367,20 +1367,35 @@ def test_rip_auto_summary_with_two_routers_sharing_one_subnet_of_the_major(net):
 
 def test_rip_version_1_over_a_split_network_says_version_1_not_auto_summary(net):
     """Found by a held-out lab: a v1 router with `no auto-summary` was told it lacked `no
-    auto-summary`. Version 1 always summarises, so the finding names version 1 and asks for
-    `version 2`."""
+    auto-summary`. Version 1 always summarises, so in a file where every router runs version 1
+    the finding names version 1 and asks for `version 2`."""
+    a, b = net.router("A", "2911"), net.router("B", "2911")
+    a["g0/0"].connect(b["g0/0"])
+    a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
+    a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
+    for r in (a, b):
+        r.config(["router rip", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
+    text = "\n".join(audit(net))
+    assert (
+        "172.16.0.0/16 is split by other networks (A | B), and A, B run RIP version 1, which always summarises" in text
+    )
+    assert "no `no auto-summary`" not in text
+    p = next(p for p in audit(net) if "run RIP version 1" in p)
+    assert p.code == "PT0604"
+    assert any("version 2" in h for h in p.help)
+
+
+def test_rip_version_1_with_no_auto_summary_beside_version_2_is_the_version_mismatch(net):
+    """r5d brief: a router with `no auto-summary` that merely runs version 1, next to one on
+    version 2, is reported as the version mismatch, not as a split network as well."""
     a, b = net.router("A", "2911"), net.router("B", "2911")
     a["g0/0"].connect(b["g0/0"])
     a["g0/0"].address, b["g0/0"].address = "10.0.0.1/30", "10.0.0.2/30"
     a["g0/1"].address, b["g0/1"].address = "172.16.1.1/24", "172.16.2.1/24"
     a.config(["router rip", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
     b.config(["router rip", " version 2", " network 10.0.0.0", " network 172.16.0.0", " no auto-summary"])
-    text = "\n".join(audit(net))
-    assert "172.16.0.0/16 is split by other networks (A | B), and A run RIP version 1, which always summarises" in text
-    assert "no `no auto-summary`" not in text
-    p = next(p for p in audit(net) if "run RIP version 1" in p)
-    assert p.code == "PT0604"
-    assert any("version 2" in h for h in p.help)
+    assert not found(net, "is split by other networks")
+    assert found(net, "RIP version mismatch on A.GigabitEthernet0/0 and B.GigabitEthernet0/0")
 
 
 def test_rip_split_needs_another_network_between_the_pieces(net):
@@ -1427,8 +1442,9 @@ def test_rip_split_is_judged_by_cabling_when_the_links_between_are_broken(net):
             ["router rip", " version 2", f" network 200.100.{k}.0", f" network 200.100.{k + 1}.0", " no auto-summary"]
         )
     r[4].config(["router rip", " network 200.100.4.0", " network 172.20.0.0"])
-    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and A run RIP with auto-summary on")
-    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and E run RIP version 1")
+    # E runs version 1 and lacks `no auto-summary` too: both are named for the missing line
+    assert found(net, "172.20.0.0/16 is split by other networks (A | E), and A, E run RIP with auto-summary on")
+    assert not found(net, "run RIP version 1, which")
 
 
 # ---- one finding per cause
@@ -1547,3 +1563,171 @@ def test_ospf_area_across_a_cable_with_broken_addresses():
     edit(r5, " ip address 10.0.35.2 255.255.255.0", " ip address 10.0.53.2 255.255.255.0")
     edit(r5, " network 10.0.35.0 0.0.0.255 area 10", " network 10.0.53.0 0.0.0.255 area 0")
     assert found(net, "OSPF area differs across the cable R3.FastEthernet0/0 to R5.FastEthernet0/0")
+
+
+# ---- round 5e: faults the Seamus-style practice labs still hid (r5d's "still missed" list)
+
+
+def _stick(net, *, pc_port="fa0/3", pc_vlan=None):
+    """R1 on a stick to SW (VLANs 10 and 20), PC10 in VLAN 10 on fa0/2, and PC on `pc_port`."""
+    r, sw = net.router("R1", "2911"), net.switch("SW")
+    r["g0/0"].connect(sw["g0/1"])
+    r.config(["interface g0/0", " no shutdown"])
+    for v in (10, 20):
+        r.config([f"interface g0/0.{v}", f" encapsulation dot1Q {v}", f" ip address 192.168.{v}.1 255.255.255.0"])
+    sw.config(["vlan 10", "vlan 20", "interface g0/1", " switchport mode trunk"])
+    sw.config(["interface fa0/2", " switchport mode access", " switchport access vlan 10"])
+    net.pc("PC10", ip="192.168.10.10/24", gateway="192.168.10.1")["fa0"].connect(sw["fa0/2"])
+    if pc_vlan is not None:
+        sw.config([f"interface {pc_port}", " switchport mode access", f" switchport access vlan {pc_vlan}"])
+    net.pc("PC", ip="192.168.10.11/24", gateway="192.168.10.1")["fa0"].connect(sw[pc_port])
+    return net
+
+
+def test_a_host_on_a_vlan_1_port_with_another_vlans_address(net):
+    """r5d family 1 (broken-6 Admin-2, RS-Lab PC-3): a host cabled to a port left in VLAN 1
+    while its address is VLAN 10's. Said even when another fault on the segment would have
+    hidden the older "every other host has a VLAN" check."""
+    _stick(net)
+    net.device("R1").config(["interface g0/0.10", " ip address 192.168.1.1 255.255.255.0"])  # a fault nearby
+    assert found(
+        net,
+        "PC is on SW.FastEthernet0/3, which has no VLAN set (VLAN 1), but its address 192.168.10.11 is in "
+        "192.168.10.0/24, VLAN 10's subnet",
+    )
+    assert next(p for p in audit(net) if p.startswith("PC is on")).code == "PT0327"
+
+
+def test_a_host_in_vlan_1_is_fine_where_vlan_1_has_its_subnet(net):
+    """A flat LAN (router port untagged, everything in VLAN 1) and a host whose port says its
+    VLAN aren't the VLAN 1 fault."""
+    r, sw = net.router("R1", "2911"), net.switch("SW")
+    r["g0/0"].connect(sw["g0/1"])
+    r["g0/0"].address = "192.168.10.1/24"
+    net.pc("PC", ip="192.168.10.11/24", gateway="192.168.10.1")["fa0"].connect(sw["fa0/3"])
+    assert not found(net, "has no VLAN set")
+    assert not found(_stick(pktlib.new(seed=1), pc_vlan=10), "has no VLAN set")
+
+
+def test_a_host_mask_that_leaves_no_neighbour(net):
+    """r5d family 2 (6routerBroken PC1): a /30 host behind an unaddressed router port, no
+    gateway: nothing holds the one other address its mask allows."""
+    r, sw = net.router("R1", "2911"), net.switch("SW")
+    r["g0/0"].connect(sw["g0/1"])
+    net.pc("PC1", ip="192.168.1.10/30")["fa0"].connect(sw["fa0/2"])
+    p = next(p for p in audit(net) if p.startswith("PC1's mask"))
+    assert p.startswith("PC1's mask 255.255.255.252 (/30) leaves room for only 192.168.1.9 besides itself")
+    assert p.code == "PT1009"
+
+
+def test_a_host_on_a_30_with_its_gateway_is_fine(net):
+    r = net.router("R1", "2911")
+    r["g0/0"].address = "192.168.1.9/30"
+    r["g0/0"].connect(net.pc("PC1", ip="192.168.1.10/30", gateway="192.168.1.9")["fa0"])
+    assert not found(net, "leaves room")
+
+
+def _serial_pair(net, a_ip, b_ip):
+    a, b = net.router("A", "1841+WIC-2T"), net.router("B", "1841+WIC-2T")
+    a["s0/0/0"].connect(b["s0/0/0"])
+    if a_ip:
+        a["s0/0/0"].address = a_ip
+    if b_ip:
+        b["s0/0/0"].address = b_ip
+    return a, b
+
+
+def test_ospf_area_differs_where_one_end_has_no_address_yet(net):
+    """r5d family 3 (broken-2 Bandon, broken-5 Navan): the area typo hides behind a link fault.
+    The unaddressed end is judged by the area its own statements give the link's subnet."""
+    a, b = _serial_pair(net, "10.0.0.1/30", None)
+    a.config(["router ospf 1", " network 10.0.0.0 0.0.0.3 area 0"])
+    b.config(["router ospf 1", " network 10.0.0.0 0.0.0.3 area 1"])
+    assert found(
+        net,
+        "OSPF area differs across the cable B.Serial0/0/0 to A.Serial0/0/0: A has 10.0.0.0/30 in area 0, but "
+        "B's OSPF statements put it in area 1 (B.Serial0/0/0 has no address in it yet)",
+    )
+    net = pktlib.new(seed=1)
+    a, b = _serial_pair(net, "10.0.0.1/30", None)
+    for r in (a, b):
+        r.config(["router ospf 1", " network 10.0.0.0 0.0.0.3 area 0"])
+    assert not found(net, "OSPF area differs")
+
+
+def test_a_host_with_ip_settings_but_no_cable(net):
+    """r5d family 4 (broken-3 LK-2, its switch port swapped for a fibre card): the host is
+    set up but nothing connects it."""
+    sw = net.switch("SW")
+    net.pc("PC1", ip="192.168.10.11/24")["fa0"].connect(sw["fa0/1"])
+    net.pc("PC2", ip="192.168.10.12/24")
+    net.pc("Spare")
+    p = next(p for p in audit(net) if "no cable" in p)
+    assert p == "PC2 has IP settings (192.168.10.12/24) but no cable; the rest of 192.168.10.0/24 is cabled to SW"
+    assert p.code == "PT1010"
+    assert not found(net, "Spare")
+
+
+def _cardless(net, e_nets):
+    w, e = net.router("W", "1841+WIC-2T"), net.router("E", "1841")
+    w["s0/0/1"].address = "172.30.2.1/30"
+    w["fa0/0"].address, e["fa0/0"].address = "172.31.4.1/24", "172.31.5.1/24"
+    w.config(["router rip", " version 2", " network 172.30.0.0", " network 172.31.0.0", " no auto-summary"])
+    e.config(["router rip", " version 2", *(f" network {n}" for n in e_nets), " no auto-summary"])
+    return net
+
+
+def test_a_router_missing_its_serial_card(net):
+    """r5d family 4 (broken-4 Enniscorthy, no HWIC-2T): no serial port, a RIP statement that
+    matches nothing here, and a serial port in that network waiting on another router."""
+    _cardless(net, ["172.30.0.0", "172.31.0.0"])
+    p = next(p for p in audit(net) if p.startswith("E has no serial port"))
+    assert "covers W.Serial0/0/1 (172.30.2.1/30), which has no cable" in p
+    assert p.code == "PT0210"
+    assert not found(_cardless(pktlib.new(seed=1), ["172.31.0.0"]), "has no serial port")
+
+
+def _eigrp_chain(net, names, links):
+    rs = {n: net.router(n, "2811") for n in names}
+
+    def free(r):
+        return r["fa0/1"] if r["fa0/0"].link else r["fa0/0"]
+
+    for x, y in links:
+        free(rs[x]).connect(free(rs[y]))
+    for r in rs.values():
+        r.config(["router eigrp 1", " network 10.0.0.0", " no auto-summary"])
+    return rs
+
+
+def test_eigrp_stub_on_a_transit_router(net):
+    """r5d family 5 (broken-3 Donegal): A - B - C with B a stub: C reaches A only through B."""
+    rs = _eigrp_chain(net, "ABC", [("A", "B"), ("B", "C")])
+    rs["B"].config(["router eigrp 1", " eigrp stub"])
+    p = next(p for p in audit(net) if "eigrp stub" in p)
+    assert p.startswith("B has `eigrp stub` under `router eigrp 1`, but it sits between EIGRP routers: A reaches")
+    assert p.code == "PT0804"
+
+
+def test_eigrp_stub_on_a_dual_homed_branch_is_fine(net):
+    """The stub design itself: S cabled to two hubs that are cabled to each other."""
+    rs = _eigrp_chain(net, "ABS", [("A", "B"), ("A", "S"), ("B", "S")])
+    rs["S"].config(["router eigrp 1", " eigrp stub"])
+    assert not found(net, "sits between EIGRP routers")
+
+
+def test_a_serial_link_wider_than_the_rest(net):
+    """r5d family 6 (5routerBroken Castlebar): both ends /24 with one address between them,
+    where the other serial links are /30. The ends agree, so no subnet check sees it."""
+    r = [net.router(n, "1841+WIC-2T") for n in "ABCD"]
+    for k in range(3):
+        r[k]["s0/0/1"].connect(r[k + 1]["s0/0/0"])
+    r[0]["s0/0/1"].address, r[1]["s0/0/0"].address = "10.0.1.1/24", "10.0.1.1/24"
+    r[1]["s0/0/1"].address, r[2]["s0/0/0"].address = "10.0.2.1/30", "10.0.2.2/30"
+    r[2]["s0/0/1"].address, r[3]["s0/0/0"].address = "10.0.3.1/30", "10.0.3.2/30"
+    p = next(p for p in audit(net) if "on a serial link" in p)
+    assert p.startswith("A.Serial0/0/1 (10.0.1.1/24) and B.Serial0/0/0 (10.0.1.1/24) are both /24 on a serial link")
+    assert p.code == "PT0111"
+    for k, x in ((1, "s0/0/1"), (2, "s0/0/0"), (2, "s0/0/1"), (3, "s0/0/0")):
+        r[k][x].address = r[k][x].address.replace("/30", "/24")
+    assert not found(net, "on a serial link")

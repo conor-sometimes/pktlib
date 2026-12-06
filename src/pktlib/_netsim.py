@@ -1106,6 +1106,7 @@ def check(net: Network, ios: dict[str, Ios], earlier: Iterable[Found]) -> list[F
             h.ip, h.gateway = m.hosts[h.name].ip, m.hosts[h.name].gateway
     found += _gaps(m, mh, list(earlier) + found)
     found += _odd_hosts(m, mh, [t for t, _d in list(earlier) + found])
+    found += _narrow_hosts(m)
     named = {d for _t, devs in list(earlier) + found for d in devs}
     said = " ".join(t for t, _d in list(earlier) + found)
     hosts = sorted((h for h in m.hosts.values() if h.ip is not None and h.name not in m.opaque), key=lambda h: h.name)
@@ -1314,6 +1315,7 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
         )
 
     # hosts: no gateway though a router is on the segment; no router in the host's VLAN
+    vlan_nets = _vlan_subnets(mh)
     routed_segs = {i.seg for i in mh.l3 if i.dev in mh.routers} | set(mh.port_seg.values())
     for h in sorted(mh.hosts.values(), key=lambda h: h.name):
         if h.name in m.opaque:
@@ -1329,6 +1331,9 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
             out.append(
                 (f"{h.name} has no default gateway, and {', '.join(near) or 'a router'} is on its LAN", (h.name, *near))
             )
+        if (wrong := _vlan_one(mh, h, vlan_nets, said)) is not None:
+            out.append(wrong)
+            continue
         if h.seg not in routed_segs and any(s in routed_segs for s in _same_switches(mh, h)):
             if any(set(d) & (mh.seg_devices.get(h.seg, set()) - {h.name}) for _t, d in earlier):
                 continue  # a finding already names a device on its segment
@@ -1367,6 +1372,59 @@ def _gaps(m: Model, mh: Model, earlier: list[Found]) -> list[Found]:
     return out
 
 
+def _vlan_subnets(m: Model) -> dict[Net, set[int]]:
+    """Each subnet and the VLANs it is seen in: a router sub-interface's dot1Q tag, a switch's
+    `interface VlanN`, or a static host on an access port with `switchport access vlan N`."""
+    seen: dict[Net, set[int]] = defaultdict(set)
+    for me in m.ios.values():
+        for port, (iface, _up) in me.addrs.items():
+            tag = me.dot1q(port) if "." in port else None
+            if tag is not None:
+                seen[iface.network].add(tag[0])
+            elif port.lower().startswith("vlan") and port[4:].isdigit():
+                seen[iface.network].add(int(port[4:]))
+    for h in m.hosts.values():
+        at = _switch_port(m, h)
+        if h.ip is None or h.dhcp or at is None:
+            continue
+        sp, me = at
+        if me.mode(sp.name) != "trunk" and any(
+            _starts(ln, "switchport", "access", "vlan") is not None for ln in me.body(sp.name)
+        ):
+            seen[h.ip.network].add(me.access_vlan(sp.name))
+    return seen
+
+
+def _vlan_one(m: Model, h: Host, vlan_nets: dict[Net, set[int]], said: list[str]) -> Found | None:
+    """A static host on a switch port left in VLAN 1 (no `switchport access vlan`) whose address
+    belongs to one other VLAN's subnet, and with nothing in VLAN 1 that could serve it: it was
+    plugged into the wrong port (or the port was never given its VLAN). Said whatever else is
+    wrong nearby, since moving the cable is a fix of its own."""
+    at = _switch_port(m, h)
+    if at is None or h.dhcp or h.ip is None or h.name in m.opaque:
+        return None
+    sp, me = at
+    if me.mode(sp.name) == "trunk" or any(
+        _starts(ln, "switchport", "access", "vlan") is not None for ln in me.body(sp.name)
+    ):
+        return None
+    if any(t.startswith(f"{h.name} is on ") for t in said):
+        return None  # its VLAN is reported already
+    if any(i.seg == h.seg and h.ip.ip in i.iface.network for i in m.l3):
+        return None  # something in VLAN 1 here has its subnet: it may well work
+    homes = [(n, v) for n, v in vlan_nets.items() if h.ip.ip in n]
+    vlans = {v for _n, vs in homes for v in vs}
+    if len(vlans) != 1 or 1 in vlans:
+        return None
+    (vlan,) = vlans
+    subnet = min((n for n, _v in homes), key=lambda n: n.prefixlen)
+    return (
+        f"{h.name} is on {sp.device.name}.{sp.name}, which has no VLAN set (VLAN 1), but its address "
+        f"{h.ip.ip} is in {subnet}, VLAN {vlan}'s subnet",
+        (h.name, sp.device.name),
+    )
+
+
 def _odd_hosts(m: Model, mh: Model, said: list[str]) -> list[Found]:
     """A static host whose subnet differs from the other hosts on its LAN, where at least two
     of them agree, and none of the LAN's router ports says otherwise."""
@@ -1402,6 +1460,32 @@ def _odd_hosts(m: Model, mh: Model, said: list[str]) -> list[Found]:
                         (name,),
                     )
                 )
+    return out
+
+
+def _narrow_hosts(m: Model) -> list[Found]:
+    """A static host with a /30 (or narrower) mask and no gateway inside it, where no device in
+    the file has the one other address the mask allows: nothing can ever answer it, so the mask
+    is the fault (a host behind an unaddressed router port has nothing else to judge it by)."""
+    out: list[Found] = []
+    held = {i.ip for me in m.ios.values() for i, _u in me.addrs.values()}
+    held |= {h.ip.ip for h in m.hosts.values() if h.ip is not None}
+    for h in sorted(m.hosts.values(), key=lambda h: h.name):
+        if h.ip is None or h.dhcp or h.name in m.opaque or h.ip.network.prefixlen < 30:
+            continue
+        if h.gateway is not None and h.gateway in h.ip.network:
+            continue  # a gateway inside it: the gateway checks judge that
+        room = [a for a in h.ip.network.hosts() if a != h.ip.ip]
+        if any(a in held for a in room):
+            continue
+        what = f"room for only {', '.join(map(str, room))} besides itself" if room else "no room for any other address"
+        out.append(
+            (
+                f"{h.name}'s mask {h.ip.netmask} (/{h.ip.network.prefixlen}) leaves {what}, and no device "
+                "in the file has that address, so it can't reach anything",
+                (h.name,),
+            )
+        )
     return out
 
 
