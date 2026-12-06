@@ -569,6 +569,36 @@ The config names an interface that only exists with a module the device doesn't 
 - why: the module that has this port isn't in the router, so the port, and any cable to it, doesn't exist
 - fix: on {dev}: power off, fit the module (a WIC/HWIC for serial ports), power on, re-cable
 
+### PT0210: a router missing the serial card its link needs (error)
+
+A router with empty slots and no serial port, whose routing statement covers another router's uncabled serial port.
+- why: its routing points at a serial link, and another router's serial port in that network waits with no cable: the card, and the cable with it, are missing
+- fix: on {dev}: `copy run start`, power off, fit a serial card (HWIC-2T or WIC-2T), power on, cable it to the waiting serial port and give the new port its address
+
+## PT10xx: hosts and gateways
+
+### PT1010: a host with IP settings but no cable (warning)
+
+A PC, server or printer has an address but no cable.
+- why: it was set up to be on a LAN, but nothing connects it (look for a free port of the right kind on its switch)
+- fix: cable {host} to a free port on its LAN's switch, in the right VLAN
+
+## PT01xx: addressing
+
+### PT0111: a serial link wider than the file's other serial links (warning)
+
+Both ends of a serial cable share a mask wider than /30 while the file's other serial links are /30.
+- why: a point-to-point link needs two addresses; the other serial links are /30, so this one was meant to be too
+- fix: on {dev} and {dev2}: give the link a /30 (255.255.255.252), one address at each end
+
+## PT08xx: EIGRP
+
+### PT0804: eigrp stub on a router others reach the network through (error)
+
+`eigrp stub` on a router that other EIGRP routers depend on to reach the rest.
+- why: a stub router advertises only its own networks, so routers behind it learn nothing beyond it, and nothing learns theirs
+- fix: on {dev}: {proc} / no {line}
+
 ## PT05xx: routing (any protocol) and static routes
 
 ### PT0515: a network statement that matches no interface (warning)
@@ -633,6 +663,12 @@ The SVI in the subnet of a switch's default gateway is shut down.
 - why: the switch can't be reached for management
 - fix: on {dev}: interface {port} / no shutdown
 
+### PT0327: a host in VLAN 1 with another VLAN's address (error)
+
+A host plugged into a port left in VLAN 1, though its address is in another VLAN's subnet.
+- why: its address belongs to that VLAN (a router sub-interface, a VLAN interface or other hosts are in it), but the port puts it in VLAN 1, where nothing has that subnet
+- fix: move {host}'s cable to a port in VLAN {vlan}, or on {dev}: interface {port} / switchport mode access / switchport access vlan {vlan}
+
 ### PT0326: a host left in VLAN 1 (warning)
 
 A host port with no VLAN set, among host ports that all have one.
@@ -688,6 +724,12 @@ Both ends of a cable run OSPF on it in different areas (reported even when the a
 - fix: put the link in one area on both routers' network statements
 
 ## PT10xx: hosts and gateways
+
+### PT1009: a host mask that leaves no room for a neighbour (error)
+
+A static host with a /30 or narrower mask, no gateway inside it, and nobody at the other address.
+- why: a /30 holds two addresses; with nobody at the other one, the host can't reach its gateway or anyone else
+- fix: on {host}: Desktop > IP Configuration, the LAN's mask (usually 255.255.255.0) and its gateway
 
 ### PT1008: a host in another subnet from the rest of its LAN (warning)
 

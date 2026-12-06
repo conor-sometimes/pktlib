@@ -315,8 +315,19 @@ def check(net: Network, earlier: Iterable[Found] = ()) -> list[Found]:
     found += _third(net, ios, links)
     found += _routing(net, ios)
     found += _serial(net, ios)
+    found += _serial_masks(net, ios)
     found += _icmp_both_ways(net, ios)
     found = list(dict.fromkeys(found))
+    # an area told for an end with no address yet, when the same subnet's mismatch is told already
+    mismatch = [t for t, _d in found if t.startswith("OSPF area mismatch on ")]
+    found = [
+        (t, d)
+        for t, d in found
+        if not (
+            t.endswith("has no address in it yet)")
+            and any(f"({t.split(' has ')[1].split(' in area')[0]})" in o and all(x in o for x in d) for o in mismatch)
+        )
+    ]
     from ._netsim import check as _model_check  # it builds on this module
 
     found += _model_check(net, ios, [*earlier, *found])
@@ -1619,6 +1630,63 @@ def _physical(net: Network, ios: dict[str, Ios]) -> list[Found]:
             who = ", ".join(users) if users else ", ".join(cabled)
             why = "is the gateway of" if users else "is cabled to"
             found.append((f"{d.name} is powered off, and it {why} {who}: nothing passes through it", (d.name,)))
+    # a host with its IP settings filled in but no cable at all (its switch port may be gone)
+    for d in net.devices:
+        if d.has_ios or d.kind not in ("Pc", "Laptop", "Server", "Printer"):
+            continue
+        wired = [p for p in d if p.type.startswith(("eCopper", "eFiber"))]
+        if not wired or any(p.link for p in d) or any(d.name in {e.device for e in ln.ends} for ln in net.links):
+            continue  # cabled, or a cable that names it but can't be followed (told elsewhere)
+        try:
+            mine = next(ipaddress.IPv4Interface(a) for p in wired if (a := p.address) is not None)
+        except (StopIteration, ValueError):
+            continue  # no address, or one that isn't IPv4 (told elsewhere)
+        near: set[str] = set()
+        for h in net.devices:
+            if h is d or h.has_ios:
+                continue
+            for p in h:
+                with contextlib.suppress(ValueError):
+                    if (a := p.address) and ipaddress.IPv4Interface(a).ip in mine.network and p.peer is not None:
+                        near.add(p.peer.device.name)
+        where = f"; the rest of {mine.network} is cabled to {', '.join(sorted(near))}" if near else ""
+        found.append((f"{d.name} has IP settings ({mine.with_prefixlen}) but no cable{where}", (d.name, *sorted(near))))
+    # a router with empty card slots and no serial port, whose routing statement matches none of
+    # its interfaces but does cover another router's addressed serial port that has no cable:
+    # the card (and the cable with it) is what's missing
+    for name, me in ios.items():
+        d = me.dev
+        if d.kind != "Router" or any(p.name.startswith("Serial") for p in d) or not d.free_slots():
+            continue
+        held = [i for i, _u in me.addrs.values()]
+        for proc in me.procs:
+            if proc.kind not in IGPS:
+                continue
+            for ln in proc.body:
+                if not _starts(ln, "network"):
+                    continue
+                probe = Proc(proc.kind, proc.ident, proc.header, [ln])
+                if any(me.covers(probe, "", i) is not None for i in held):
+                    continue
+                loose = [
+                    f"{o}.{port} ({iface.with_prefixlen})"
+                    for o, them in sorted(ios.items())
+                    if o != name and them.dev.kind == "Router"
+                    for port, (iface, _up) in sorted(them.addrs.items())
+                    if port.startswith("Serial")
+                    and net.link_at(o, port) is None
+                    and me.covers(probe, "", iface) is not None
+                ]
+                if loose:
+                    found.append(
+                        (
+                            f"{name} has no serial port (no serial card in its empty slots), but "
+                            f"`{ln.strip()}` under {proc.label} matches none of its interfaces and covers "
+                            f"{', '.join(loose)}, which has no cable",
+                            (name, *(x.split(".")[0] for x in loose)),
+                        )
+                    )
+    found += _transit_stubs(net, ios)
     for name, me in ios.items():
         d = me.dev
         for port, body in me.bodies.items():
@@ -1636,6 +1704,95 @@ def _physical(net: Network, ios: dict[str, Ios]) -> list[Found]:
                     (name,),
                 )
             )
+    return found
+
+
+def _transit_stubs(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """`eigrp stub` on a router other EIGRP routers depend on: a stub doesn't pass on routes it
+    learns, so a router reached only through it is cut off from the rest. Judged by cabling
+    (routers cabled together with a shared AS), whatever the links' addressing, so a dual-homed
+    branch stub, which nothing sits behind, isn't reported."""
+    found: list[Found] = []
+    asn = {n: {p.ident for p in me.runs("eigrp")} for n, me in ios.items() if me.dev.kind == "Router"}
+    edges: dict[str, set[str]] = defaultdict(set)
+    for link in net.links:
+        try:
+            a, b = link.ports
+        except PktError:
+            continue
+        x, y = a.device.name, b.device.name
+        if x != y and asn.get(x, set()) & asn.get(y, set()):
+            edges[x].add(y)
+            edges[y].add(x)
+
+    def reach(start: str, without: str) -> set[str]:
+        seen: set[str] = {start}
+        todo = [start]
+        while todo:
+            for nb in edges[todo.pop()] - seen - {without}:
+                seen.add(nb)
+                todo.append(nb)
+        return seen
+
+    for name, me in sorted(ios.items()):
+        for proc in me.runs("eigrp"):
+            line = next((ln.strip() for ln in proc.body if _starts(ln, "eigrp", "stub") is not None), None)
+            if line is None or "leak-map" in line.split() or len(edges[name]) < 2:
+                continue
+            pieces: list[set[str]] = []
+            for nb in sorted(edges[name]):
+                if not any(nb in pc for pc in pieces):
+                    pieces.append(reach(nb, name))
+            if len(pieces) < 2:
+                continue
+            sizes = [len(pc) for pc in pieces]
+            behind = sorted(pieces[sizes.index(min(sizes))])
+            found.append(
+                (
+                    f"{name} has `{line}` under {proc.label}, but it sits between EIGRP routers: "
+                    f"{', '.join(behind)} {'reaches' if len(behind) == 1 else 'reach'} the rest only through it, "
+                    "and a stub doesn't pass on routes it learns",
+                    (name, *behind),
+                )
+            )
+    return found
+
+
+def _serial_masks(net: Network, ios: dict[str, Ios]) -> list[Found]:
+    """Both ends of a serial cable with the same mask wider than /30, where most of the file's
+    other addressed serial ports are /30: the two ends agree, so no subnet check notices, but
+    the link was meant to be a /30 like the rest (and is often a duplicate address too)."""
+    found: list[Found] = []
+    serial = {
+        (n, port): iface
+        for n, me in ios.items()
+        if me.dev.kind == "Router"
+        for port, (iface, _u) in me.addrs.items()
+        if port.startswith("Serial") and "." not in port
+    }
+    for link in net.links:
+        try:
+            a, b = link.ports
+        except PktError:
+            continue
+        ka, kb = (a.device.name, a.name), (b.device.name, b.name)
+        if ka not in serial or kb not in serial:
+            continue
+        ia, ib = serial[ka], serial[kb]
+        if ia.network.prefixlen != ib.network.prefixlen or ia.network.prefixlen >= 30:
+            continue
+        others = [i.network.prefixlen for k, i in serial.items() if k not in (ka, kb)]
+        thirty = others.count(30)
+        if thirty < 3 or thirty * 2 <= len(others):
+            continue
+        found.append(
+            (
+                f"{a.device.name}.{a.name} ({ia.with_prefixlen}) and {b.device.name}.{b.name} "
+                f"({ib.with_prefixlen}) are both /{ia.network.prefixlen} on a serial link, where {thirty} of "
+                f"the file's other {len(others)} addressed serial ports are /30",
+                (a.device.name, b.device.name),
+            )
+        )
     return found
 
 
@@ -1701,6 +1858,25 @@ def _protocol_facts(net: Network, ios: dict[str, Ios]) -> list[Found]:
                     (a.device.name, b.device.name),
                 )
             )
+        # one end has no address in the link's subnet yet (none, or another subnet): the area its
+        # own statements would give the far end's subnet, against the area the far end uses
+        for p, q, ip_, iq, op, oq in ((a, b, ia, ib, oa, ob), (b, a, ib, ia, ob, oa)):
+            if op or not oq or q.name not in iq.addrs:
+                continue
+            far = iq.addrs[q.name][0]
+            if p.name in ip_.addrs and ip_.addrs[p.name][0].network == far.network:
+                continue
+            would = {x for pr in ip_.runs("ospf") if (x := ip_.covers(pr, p.name, far)) is not None}
+            if would and not would & oq:
+                found.append(
+                    (
+                        f"OSPF area differs across the cable {p.device.name}.{p.name} to {q.device.name}.{q.name}: "
+                        f"{q.device.name} has {far.network} in area {', '.join(sorted(oq))}, but {p.device.name}'s "
+                        f"OSPF statements put it in area {', '.join(sorted(would))} ({p.device.name}.{p.name} "
+                        "has no address in it yet)",
+                        (p.device.name, q.device.name),
+                    )
+                )
         # an addressed link both ends' EIGRP covers is reported by the per-subnet check (PT0801)
         covered_both = (
             a.name in ia.addrs
@@ -1985,13 +2161,15 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
     # summarises at the classful boundary, `no auto-summary` or not.
     rip = {n: me for n, me in ios.items() if me.runs("rip")}
     v1 = {n for n, me in rip.items() if all(me.rip_version(p) == 1 for p in me.runs("rip"))}
-    v2_auto = {
+    # auto-summary on: no `no auto-summary`, whatever the version. A version 1 router with `no
+    # auto-summary` still summarises, but when some router runs version 2 the version mismatch
+    # names it already, so it's told here only in an all version 1 file.
+    auto = {
         n
         for n, me in rip.items()
-        if n not in v1
-        and any(me.rip_version(p) == 2 for p in me.runs("rip"))
-        and not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
+        if not any(_starts(ln, "no", "auto-summary") == [] for p in me.runs("rip") for ln in p.body)
     }
+    v1 = v1 - auto if len(v1) == len(rip) else set()
     covered: dict[str, list[ipaddress.IPv4Interface]] = {
         n: [i for i, _u in me.addrs.values() if any(me.covers(p, "", i) is not None for p in me.runs("rip"))]
         for n, me in rip.items()
@@ -2061,19 +2239,21 @@ def _odds(net: Network, ios: dict[str, Ios], links: dict[tuple[str, str], Port])
             continue
         parts = " | ".join(", ".join(g) for g in groups.values())
         border = [n for n in having if any(i.ip not in major for i in covered[n])]
-        if culprits := sorted(n for n in border if n in v2_auto):
+        if culprits := sorted(n for n in border if n in auto):
             found.append(
                 (
-                    f"{major} is split by other networks ({parts}), and {', '.join(culprits)} run RIP with "
-                    "auto-summary on (no `no auto-summary`), so each advertises the whole of it",
+                    f"{major} is split by other networks ({parts}), and {', '.join(culprits)} "
+                    f"{'runs' if len(culprits) == 1 else 'run'} RIP with auto-summary on (no `no auto-summary`), "
+                    "so each advertises the whole of it",
                     tuple(culprits),
                 )
             )
         if culprits := sorted(n for n in border if n in v1):
             found.append(
                 (
-                    f"{major} is split by other networks ({parts}), and {', '.join(culprits)} run RIP "
-                    "version 1, which always summarises at the classful boundary, so each advertises "
+                    f"{major} is split by other networks ({parts}), and {', '.join(culprits)} "
+                    f"{'runs' if len(culprits) == 1 else 'run'} RIP version 1, which always summarises at the "
+                    "classful boundary, so each advertises "
                     "the whole of it",
                     tuple(culprits),
                 )
