@@ -555,6 +555,12 @@ RIP v2 summarises at classful boundaries unless told not to.
 - why: labs ask for `no auto-summary` with version 2; it matters with discontiguous networks
 - fix: on {dev}: router rip / no auto-summary
 
+### PT1205: a trunk on a port with no cable (note)
+
+A port set to trunk that the topology leaves uncabled.
+- why: markers look for it: a trunk nobody uses hands every VLAN to whoever plugs in
+- fix: on {dev}: interface {port} / switchport mode access / shutdown
+
 ## PT02xx: links and cables
 
 ### PT0208: a powered-off device others depend on (error)

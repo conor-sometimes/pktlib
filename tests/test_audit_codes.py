@@ -105,6 +105,7 @@ SAMPLES = {
     "PT1201": "S3.FastEthernet0/1 is a trunk but still has `switchport access vlan 30`: a port is access or trunk, not both",
     "PT1202": "DSW.Port-channel1 is a trunk without `switchport nonegotiate`, so DTP is on",
     "PT1203": "R1: `line vty 0 4` has no `transport input ssh`, so it takes Telnet as well as SSH",
+    "PT1205": "SW7.GigabitEthernet0/2 is a trunk but has no cable: an unused port should be an access port, shut down",
     "PT1204": "R2: `router rip` runs version 2 with auto-summary on (no `no auto-summary`), and R2.Serial0/0/0 is a subnet that it summarises",
     "PT1301": "R1 has no route to 192.168.4.0/24 (pings PC0 to PC1 stop there)",
     "PT1302": "Pings PC0 to PC1 loop: R1 -> R2 -> R1",
