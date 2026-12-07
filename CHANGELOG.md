@@ -4,6 +4,8 @@
 
 ### Added
 
+- Hardening note PT1205: a trunk on a port with no cable (an unused port should be an access
+  port, shut down). From NRS CA2 (ATU, Dec 2026): "SW7 Gi0/2 configured as trunk".
 - Fifth round of audit checks, from troubleshooting labs:
   - a powered-off device others depend on (reported first)
   - config for a port whose module isn't fitted

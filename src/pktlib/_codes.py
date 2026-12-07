@@ -1145,6 +1145,18 @@ CODES: list[Code] = [
         ("on {dev}: router rip / no auto-summary",),
         "RIP v2 summarises at classful boundaries unless told not to.",
     ),
+    Code(
+        "PT1205",
+        "hardening",
+        "note",
+        "a trunk on a port with no cable",
+        rf"^{_p()} is a trunk but has no cable",
+        "no cable",
+        ("switchport mode",),
+        ("markers look for it: a trunk nobody uses hands every VLAN to whoever plugs in",),
+        ("on {dev}: interface {port} / switchport mode access / shutdown",),
+        "A port set to trunk that the topology leaves uncabled.",
+    ),
     # ---------------------------------------------------------------- fifth round
     Code(
         "PT0208",

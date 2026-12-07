@@ -147,6 +147,11 @@ def test_hardening_marking_points(net):
             " switchport mode access",
         ]
     )
+    peer = net.switch("S4")
+    for n in (1, 3, 4):
+        sw[f"fa0/{n}"].connect(peer[f"fa0/{n}"])
+    peer.config([f"interface FastEthernet0/{n}\n switchport mode trunk\n switchport nonegotiate" for n in (1, 3, 4)])
+    peer.config(["interface FastEthernet0/1", " switchport trunk native vlan 99"])
     r = net.router("R1", "2911")
     r.config(["hostname R1", "ip domain-name contoso.com", "line vty 0 4", " login local"])
     r.generate_rsa_key(1024)
@@ -173,10 +178,33 @@ def test_hardening_is_quiet_on_the_fixed_config(net):
             " shutdown",
         ]
     )
+    peer = net.switch("S4")
+    for n in (1, 3):
+        sw[f"fa0/{n}"].connect(peer[f"fa0/{n}"])
+    peer.config([f"interface FastEthernet0/{n}\n switchport mode trunk\n switchport nonegotiate" for n in (1, 3)])
+    peer.config(["interface FastEthernet0/1", " switchport trunk native vlan 99"])
     r = net.router("R1", "2911")
     r.config(["hostname R1", "ip domain-name contoso.com", "line vty 0 4", " login local", " transport input ssh"])
     r.generate_rsa_key(1024)
     assert audit(net, hardening=True) == []
+
+
+def test_hardening_flags_a_trunk_with_no_cable(net):
+    """NRS CA2 (ATU, marked Dec 2026): "Trunking partially correct: SW7 Gi0/2 configured as
+    trunk", a port the topology leaves empty. Pings worked; the trunk was simply not needed.
+    A cabled trunk with nonegotiate stays quiet; the uncabled one is named."""
+    sw = net.switch("SW7")
+    peer = net.switch("SW1")
+    sw["g0/1"].connect(peer["g0/1"])
+    trunk = " switchport mode trunk\n switchport nonegotiate"
+    sw.config([f"interface GigabitEthernet0/1\n{trunk}", f"interface GigabitEthernet0/2\n{trunk}"])
+    peer.config([f"interface GigabitEthernet0/1\n{trunk}"])
+    assert audit(net) == []
+    found = audit(net, hardening=True)
+    assert [str(p) for p in found] == [
+        "SW7.GigabitEthernet0/2 is a trunk but has no cable: an unused port should be an access port, shut down"
+    ]
+    assert found[0].code == "PT1205" and found[0].devices == ("SW7",)
 
 
 def test_hardening_skips_vty_without_an_rsa_key(net):

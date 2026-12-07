@@ -19,7 +19,7 @@ A clean audit doesn't prove a ping works: still test in Packet Tracer.
 `audit(net, hardening=True)` (`pktlib audit --hardening`) also lists security settings a
 marker looks for that the network runs fine without: a trunk port still carrying a
 `switchport access vlan`, a trunk port (shut down or not) without `switchport nonegotiate`,
-and VTY lines on a device with an RSA key that don't say `transport input ssh`. These are
+a trunk port with no cable, and VTY lines on a device with an RSA key that don't say `transport input ssh`. These are
 marking points, not Packet Tracer behaviour: LAN Cybersecurity Assignment 2 (ATU, marked
 1 Dec 2026) lost marks on all three in a file whose pings and SSH login worked. RIP version 2
 with auto-summary on is listed there too: it only breaks routing with discontiguous networks,
@@ -179,6 +179,7 @@ def _classful_len(ip: ipaddress.IPv4Address) -> int:
 def hardening(net: Network) -> list[Problem]:
     """Security settings a marker checks that the network works without (see the module doc)."""
     problems: list[Problem] = []
+    cabled = {(dev, port) for link in net.links for dev, port in _ends(link)}
     for d in net.devices:
         if not d.has_ios:
             continue
@@ -205,6 +206,17 @@ def hardening(net: Network) -> list[Problem]:
                 shut = " (it's shut down, but still counts)" if _says(body, "shutdown") else ""
                 problems.append(
                     Problem(f"{d.name}.{name} is a trunk without `switchport nonegotiate`, so DTP is on{shut}", d.name)
+                )
+            # a trunk with no cable: nothing needs it, and it carries every VLAN to whoever plugs
+            # in (NRS CA2, ATU, marked Dec 2026: "trunking partially correct, SW7 Gi0/2 configured
+            # as trunk" on a port the topology leaves empty). Port-channels have no cable of their own.
+            if (d.name, name) not in cabled and not name.lower().startswith(("port-channel", "po")):
+                problems.append(
+                    Problem(
+                        f"{d.name}.{name} is a trunk but has no cable: "
+                        "an unused port should be an access port, shut down",
+                        d.name,
+                    )
                 )
         # auto-summary changes nothing when every network on the router is a whole class A, B
         # or C network; with one subnetted it summarises, which breaks discontiguous networks
